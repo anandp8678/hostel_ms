@@ -1,0 +1,179 @@
+{% extends "core/base.html" %}{% block content %}
+<div class="card p-4 mb-4 bg-white border-0 shadow-sm" style="background: linear-gradient(135deg, #ffffff 0%, #f4f8fd 100%);">
+  <div class="d-flex flex-wrap justify-content-between align-items-center gap-3">
+    <div>
+      <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
+        <h4 class="mb-0 fw-bold" style="color:var(--navy);">Daily &amp; Monthly Fee Collection Register</h4>
+        <span class="badge text-bg-success rounded-pill">₹{{ total_collected|floatformat:2 }} Collected</span>
+        <span class="badge text-bg-primary rounded-pill">{{ total_count }} Receipt{{ total_count|pluralize }}</span>
+        {% if active_building %}
+          <span class="badge text-bg-dark rounded-pill">{{ active_building.code }} &mdash; {{ active_building.name }}</span>
+        {% endif %}
+        {% if filter_method %}
+          <span class="badge text-bg-info text-dark rounded-pill">{{ filter_method }}</span>
+        {% endif %}
+      </div>
+      <div class="text-secondary small">
+        Audit individual fee receipts across Cash, UPI, Bank Transfer, and Cheque payments filtered by day, billing month, payment method, and building.
+      </div>
+    </div>
+    <div class="d-flex flex-wrap gap-2">
+      <a href="?period={{ period }}&date={{ filter_date }}&month={{ filter_month }}&date_from={{ date_from }}&date_to={{ date_to }}&method={{ filter_method }}{% if building_filter %}&building={{ building_filter }}{% endif %}&q={{ filter_q }}&export=csv"
+         class="btn btn-sm btn-outline-success fw-semibold">
+        Export CSV
+      </a>
+      <a href="?period={{ period }}&date={{ filter_date }}&month={{ filter_month }}&date_from={{ date_from }}&date_to={{ date_to }}&method={{ filter_method }}{% if building_filter %}&building={{ building_filter }}{% endif %}&q={{ filter_q }}&export=pdf"
+         class="btn btn-sm btn-danger fw-semibold">
+        Export PDF
+      </a>
+      <a href="{% url 'fees' %}{% if building_filter %}?building={{ building_filter }}{% endif %}" class="btn btn-sm btn-outline-primary fw-semibold">Fee Ledger</a>
+      <a href="{% url 'deposits_list' %}{% if building_filter %}?building={{ building_filter }}{% endif %}" class="btn btn-sm btn-outline-secondary fw-semibold">Caution Deposits</a>
+    </div>
+  </div>
+</div>
+
+<!-- Payment-Mode Breakdown Strip -->
+<div class="row g-3 mb-4">
+  <div class="col-6 col-md-4 col-lg-2">
+    <a href="?period={{ period }}&date={{ filter_date }}&month={{ filter_month }}&date_from={{ date_from }}&date_to={{ date_to }}{% if building_filter %}&building={{ building_filter }}{% endif %}&q={{ filter_q }}" class="text-decoration-none">
+      <div class="card p-3 h-100 bg-white border {% if not filter_method %}border-primary{% else %}border-0{% endif %} shadow-sm">
+        <div class="text-secondary small fw-semibold text-uppercase">All Modes</div>
+        <div class="fs-5 fw-bold text-success mt-1">₹{{ total_collected|floatformat:2 }}</div>
+        <div class="text-muted small">{{ total_count }} receipt{{ total_count|pluralize }}</div>
+      </div>
+    </a>
+  </div>
+  {% for mc in method_cards %}
+  <div class="col-6 col-md-4 col-lg-2">
+    <a href="?period={{ period }}&date={{ filter_date }}&month={{ filter_month }}&date_from={{ date_from }}&date_to={{ date_to }}&method={{ mc.key }}{% if building_filter %}&building={{ building_filter }}{% endif %}&q={{ filter_q }}" class="text-decoration-none">
+      <div class="card p-3 h-100 bg-white border {% if filter_method == mc.key %}border-primary{% else %}border-0{% endif %} shadow-sm">
+        <div class="text-secondary small fw-semibold text-uppercase">{{ mc.label }}</div>
+        <div class="fs-5 fw-bold text-dark mt-1">₹{{ mc.amount|floatformat:2 }}</div>
+        <div class="text-muted small">{{ mc.count }} txn{{ mc.count|pluralize }}</div>
+      </div>
+    </a>
+  </div>
+  {% endfor %}
+</div>
+
+<!-- Filter Toolbar -->
+<div class="card p-3 mb-4 bg-white border-0 shadow-sm">
+  <form method="get" action="{% url 'collections_report' %}" class="row g-2 align-items-end">
+    <div class="col-6 col-md-2">
+      <label class="form-label small fw-semibold text-secondary mb-1">Period</label>
+      <select name="period" class="form-select form-select-sm" onchange="this.form.submit()">
+        <option value="monthly" {% if period == 'monthly' %}selected{% endif %}>Monthly</option>
+        <option value="daily" {% if period == 'daily' %}selected{% endif %}>Daily</option>
+        <option value="custom" {% if period == 'custom' %}selected{% endif %}>Custom Range</option>
+        <option value="all" {% if period == 'all' %}selected{% endif %}>All Time</option>
+      </select>
+    </div>
+
+    {% if period == 'daily' %}
+    <div class="col-6 col-md-2">
+      <label class="form-label small fw-semibold text-secondary mb-1">Collection Date</label>
+      <input type="date" name="date" value="{{ filter_date }}" class="form-control form-control-sm" onchange="this.form.submit()">
+    </div>
+    {% elif period == 'monthly' %}
+    <div class="col-6 col-md-2">
+      <label class="form-label small fw-semibold text-secondary mb-1">Month</label>
+      <input type="month" name="month" value="{{ filter_month }}" class="form-control form-control-sm" onchange="this.form.submit()">
+    </div>
+    {% elif period == 'custom' %}
+    <div class="col-6 col-md-2">
+      <label class="form-label small fw-semibold text-secondary mb-1">From Date</label>
+      <input type="date" name="date_from" value="{{ date_from }}" class="form-control form-control-sm">
+    </div>
+    <div class="col-6 col-md-2">
+      <label class="form-label small fw-semibold text-secondary mb-1">To Date</label>
+      <input type="date" name="date_to" value="{{ date_to }}" class="form-control form-control-sm">
+    </div>
+    {% endif %}
+
+    <div class="col-6 col-md-2">
+      <label class="form-label small fw-semibold text-secondary mb-1">Payment Mode</label>
+      <select name="method" class="form-select form-select-sm" onchange="this.form.submit()">
+        <option value="">All Payment Modes</option>
+        {% for m_val, m_lbl in payment_method_choices %}
+          <option value="{{ m_val }}" {% if filter_method == m_val %}selected{% endif %}>{{ m_lbl }}</option>
+        {% endfor %}
+      </select>
+    </div>
+
+    <div class="col-6 col-md-2">
+      <label class="form-label small fw-semibold text-secondary mb-1">Building</label>
+      <select name="building" class="form-select form-select-sm" onchange="this.form.submit()" {% if is_building_locked %}disabled{% endif %}>
+        {% if not is_building_locked %}<option value="">All Buildings</option>{% endif %}
+        {% for bld in buildings %}
+          <option value="{{ bld.code }}" {% if building_filter == bld.code %}selected{% endif %}>{{ bld.code }} &mdash; {{ bld.name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+
+    <div class="col-12 col-md-2">
+      <label class="form-label small fw-semibold text-secondary mb-1">Search</label>
+      <input type="text" name="q" value="{{ filter_q }}" class="form-control form-control-sm" placeholder="Receipt, name, UTR...">
+    </div>
+
+    <div class="col-12 col-md-auto d-flex gap-1">
+      <button type="submit" class="btn btn-sm btn-navy fw-semibold">Apply</button>
+      <a href="{% url 'collections_report' %}" class="btn btn-sm btn-outline-secondary">Reset</a>
+    </div>
+  </form>
+</div>
+
+<!-- Collections Ledger Table -->
+<div class="card bg-white border-0 shadow-sm">
+  <div class="table-responsive">
+    <table class="table table-hover align-middle mb-0 small">
+      <thead class="table-light">
+        <tr>
+          <th>Receipt No</th>
+          <th>Date</th>
+          <th>Resident</th>
+          <th>Room / Building</th>
+          <th>Fee Invoice</th>
+          <th>Method</th>
+          <th>Reference</th>
+          <th class="text-end">Amount</th>
+          <th>Recorded By</th>
+          <th class="text-end">Receipt PDF</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for p in payments %}
+        <tr>
+          <td class="fw-bold text-dark">{{ p.receipt_no }}</td>
+          <td>{{ p.paid_on|date:"d M Y" }}</td>
+          <td>
+            <a href="{% url 'student_detail' p.fee.student.pk %}" class="fw-semibold text-decoration-none" style="color:var(--navy);">
+              {{ p.fee.student.user.display_name }}
+            </a>
+            <div class="text-muted">{{ p.fee.student.roll_no }} &middot; {{ p.fee.student.year_short }}</div>
+          </td>
+          <td>
+            {% if p.fee.student.room %}
+              <span class="badge text-bg-light border text-dark">{{ p.fee.student.room }}</span>
+            {% else %}
+              <span class="text-muted">Unallocated</span>
+            {% endif %}
+          </td>
+          <td>{{ p.fee.title }}</td>
+          <td><span class="badge text-bg-info-subtle text-info-emphasis border border-info-subtle">{{ p.method }}</span></td>
+          <td class="text-secondary">{{ p.reference|default:"&mdash;" }}</td>
+          <td class="text-end fw-bold text-success">₹{{ p.amount|floatformat:2 }}</td>
+          <td class="text-muted">{{ p.recorded_by.display_name|default:"Staff" }}</td>
+          <td class="text-end">
+            <a href="{% url 'payment_pdf' p.pk %}" class="btn btn-sm btn-outline-danger py-0 px-2">PDF Receipt</a>
+          </td>
+        </tr>
+        {% empty %}
+        <tr>
+          <td colspan="10" class="text-center text-muted py-4">No payments recorded for the selected filters.</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

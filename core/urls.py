@@ -58,6 +58,7 @@ urlpatterns = [
     path("deposits/<int:pk>/refund/", v.deposit_refund, name="deposit_refund"),
     path("deposits/<int:pk>/pdf/", v.deposit_clearance_pdf, name="deposit_pdf"),
     path("payments/<int:pk>/pdf/", v.payment_receipt_pdf, name="payment_pdf"),
+    path("collections/", v.collections_report, name="collections_report"),
     path("wardens/new/", v.warden_new, name="wardens_new"),
     path("reports/", v.reports, name="reports"),
     path("menu/", v.menu, name="menu"),

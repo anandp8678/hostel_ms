@@ -21,6 +21,7 @@ from django.views.decorators.http import require_POST
 from . import forms as f
 from . import models as m
 from .pdf_services import (
+    generate_collection_report_pdf,
     generate_deposit_clearance_pdf,
     generate_fee_invoice_pdf,
     generate_fees_report_pdf,
@@ -949,6 +950,155 @@ def payment_receipt_pdf(request, pk):
     resp = HttpResponse(pdf_bytes, content_type="application/pdf")
     resp["Content-Disposition"] = f'attachment; filename="{filename}"'
     return resp
+
+
+@staff
+def collections_report(request):
+    """Daily/Monthly Fee Collection Register filtered by payment method & building with CSV and PDF exports."""
+    buildings, active_building, is_building_locked = _get_building_scope(request)
+    today = date.today()
+    period = (request.GET.get("period") or "monthly").strip().lower()
+    if period not in ("daily", "monthly", "custom", "all"):
+        period = "monthly"
+
+    filter_date_str = (request.GET.get("date") or today.isoformat()).strip()
+    filter_date_obj = parse_date(filter_date_str) or today
+    filter_month = (request.GET.get("month") or today.strftime("%Y-%m")).strip()
+    date_from_str = (request.GET.get("date_from") or today.replace(day=1).isoformat()).strip()
+    date_to_str = (request.GET.get("date_to") or today.isoformat()).strip()
+    method_filter = (request.GET.get("method") or "").strip()
+    q = (request.GET.get("q") or "").strip()
+    exp = (request.GET.get("export") or "").strip().lower()
+
+    qs = m.Payment.objects.select_related("fee__student__user", "recorded_by").prefetch_related(
+        Prefetch("fee__student__allocations", queryset=m.RoomAllocation.objects.filter(end_date__isnull=True).select_related("room__building"))
+    )
+
+    if period == "daily":
+        qs = qs.filter(paid_on=filter_date_obj)
+        period_label = f"Daily · {filter_date_obj.strftime('%d %b %Y')}"
+    elif period == "monthly":
+        try:
+            yr_m, mo_m = map(int, filter_month.split("-"))
+            m_start = date(yr_m, mo_m, 1)
+            m_end = date(yr_m, mo_m, calendar.monthrange(yr_m, mo_m)[1])
+            qs = qs.filter(paid_on__gte=m_start, paid_on__lte=m_end)
+            period_label = f"Monthly · {m_start.strftime('%B %Y')}"
+        except (ValueError, IndexError):
+            period_label = "Monthly"
+    elif period == "custom":
+        d_from = parse_date(date_from_str) or today.replace(day=1)
+        d_to = parse_date(date_to_str) or today
+        qs = qs.filter(paid_on__gte=d_from, paid_on__lte=d_to)
+        period_label = f"{d_from.strftime('%d %b %Y')} - {d_to.strftime('%d %b %Y')}"
+    else:
+        period_label = "All Time"
+
+    all_payments = list(qs)
+    if active_building:
+        all_payments = [p for p in all_payments if _student_matches_building(p.fee.student, active_building)]
+
+    if q:
+        ql = q.lower()
+        all_payments = [
+            p for p in all_payments
+            if ql in p.receipt_no.lower()
+            or ql in p.fee.student.user.display_name.lower()
+            or ql in p.fee.student.roll_no.lower()
+            or ql in p.fee.title.lower()
+            or ql in (p.reference or "").lower()
+        ]
+
+    method_totals = {m_key: Decimal("0.00") for m_key, _ in m.PAYMENT_METHOD_CHOICES}
+    method_counts = {m_key: 0 for m_key, _ in m.PAYMENT_METHOD_CHOICES}
+    for p in all_payments:
+        if p.method in method_totals:
+            method_totals[p.method] += p.amount
+            method_counts[p.method] += 1
+
+    method_cards = [
+        {
+            "key": m_key,
+            "label": m_lbl,
+            "amount": method_totals[m_key],
+            "count": method_counts[m_key],
+        }
+        for m_key, m_lbl in m.PAYMENT_METHOD_CHOICES
+    ]
+
+    if method_filter in method_totals:
+        payments = [p for p in all_payments if p.method == method_filter]
+    else:
+        payments = all_payments
+
+    total_collected = sum((p.amount for p in payments), Decimal("0.00"))
+    total_count = len(payments)
+
+    if exp == "csv":
+        resp = HttpResponse(content_type="text/csv")
+        resp["Content-Disposition"] = f'attachment; filename="collections_{period}_{today.strftime("%Y%m%d")}.csv"'
+        w = csv.writer(resp)
+        w.writerow(["Receipt No", "Date", "Roll No", "Student Name", "Year", "Building", "Room", "Fee Invoice", "Method", "Reference", "Amount", "Recorded By"])
+        for p in payments:
+            st = p.fee.student
+            rm = st.room
+            w.writerow([
+                p.receipt_no,
+                p.paid_on.isoformat(),
+                st.roll_no,
+                st.user.display_name,
+                st.year_short,
+                rm.building.code if (rm and rm.building) else "",
+                str(rm) if rm else "Unallocated",
+                p.fee.title,
+                p.method,
+                p.reference,
+                str(p.amount),
+                p.recorded_by.display_name if p.recorded_by else "Staff",
+            ])
+        return resp
+
+    if exp == "pdf":
+        title_parts = ["Hostel Fee Collection Register", period_label]
+        if active_building:
+            title_parts.append(f"{active_building.code} - {active_building.name}")
+        if method_filter:
+            title_parts.append(method_filter)
+        filtered_method_totals = {m_key: Decimal("0.00") for m_key, _ in m.PAYMENT_METHOD_CHOICES}
+        for p in payments:
+            if p.method in filtered_method_totals:
+                filtered_method_totals[p.method] += p.amount
+        pdf_bytes = generate_collection_report_pdf(
+            payments,
+            title=" · ".join(title_parts),
+            subtitle=f"Verified payment receipts ({period_label}) across {active_building.name if active_building else 'all buildings'}",
+            method_totals=filtered_method_totals,
+            staff_user=request.user,
+        )
+        resp = HttpResponse(pdf_bytes, content_type="application/pdf")
+        resp["Content-Disposition"] = f'attachment; filename="collections_{period}_{today.strftime("%Y%m%d")}.pdf"'
+        return resp
+
+    return show(
+        request,
+        "collections_report",
+        payments=payments,
+        total_collected=total_collected,
+        total_count=total_count,
+        method_cards=method_cards,
+        period=period,
+        filter_date=filter_date_obj.isoformat(),
+        filter_month=filter_month,
+        date_from=date_from_str,
+        date_to=date_to_str,
+        filter_method=method_filter,
+        filter_q=q,
+        buildings=buildings,
+        active_building=active_building,
+        is_building_locked=is_building_locked,
+        building_filter=active_building.code if active_building else "",
+        payment_method_choices=m.PAYMENT_METHOD_CHOICES,
+    )
 
 
 @staff
