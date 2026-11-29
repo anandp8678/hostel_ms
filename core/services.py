@@ -1519,3 +1519,138 @@ def cancel_room_change_request(room_change, actor=None):
     room_change.save(update_fields=["status"])
     return room_change
 
+
+@transaction.atomic
+def record_security_deposit(student, amount=None, paid_on=None, payment_method="Cash", reference="", actor=None):
+    """Record a refundable admission caution/security deposit for a student."""
+    amt = Decimal(str(amount if amount is not None else "5000.00"))
+    paid_on = paid_on or date.today()
+    valid_methods = dict(PAYMENT_METHOD_CHOICES)
+    if payment_method not in valid_methods:
+        raise ValidationError("Select a valid payment method (Cash, UPI, Bank Transfer, or Cheque).")
+    if SecurityDeposit.objects.filter(student=student, status__in=["Held", "Partially Refunded"]).exists():
+        raise ValidationError(f"{student.user.display_name} already has an active held security deposit.")
+
+    dep = SecurityDeposit(
+        student=student,
+        amount=amt,
+        paid_on=paid_on,
+        payment_method=payment_method,
+        reference=(reference or "").strip(),
+        status="Held",
+        recorded_by=actor,
+    )
+    dep.full_clean()
+    dep.save()
+
+    notify_users(
+        recipients=_gate_stakeholders(student),
+        title=f"Caution Deposit Recorded: {dep.receipt_no}",
+        message=f"Security deposit of ₹{dep.amount:,.2f} received via {dep.payment_method} for {student.user.display_name}.",
+        category="fee",
+        link="/me/fees/",
+        actor=actor,
+    )
+    return dep
+
+
+@transaction.atomic
+def log_deposit_deduction(deposit, reason, amount, incurred_on=None, actor=None):
+    """Log an itemized damage/key-loss deduction against an active SecurityDeposit."""
+    if deposit.status not in ("Held", "Partially Refunded"):
+        raise ValidationError(f"Cannot deduct from {deposit.receipt_no} (status: {deposit.status}).")
+    reason = (reason or "").strip()
+    if not reason:
+        raise ValidationError("Deduction reason is required.")
+    amt = Decimal(str(amount))
+    incurred_on = incurred_on or date.today()
+
+    max_deductible = max(Decimal("0.00"), Decimal(deposit.amount) - Decimal(deposit.deduction_amount) - Decimal(deposit.refund_amount))
+    if amt <= 0 or amt > max_deductible:
+        raise ValidationError(f"Deduction must be between ₹0.01 and ₹{max_deductible:,.2f}.")
+
+    ded = DepositDeduction(
+        deposit=deposit,
+        reason=reason,
+        amount=amt,
+        incurred_on=incurred_on,
+        recorded_by=actor,
+    )
+    ded.full_clean()
+    ded.save()
+
+    all_deds = list(deposit.deductions.all())
+    deposit.deduction_amount = sum((d.amount for d in all_deds), Decimal("0.00"))
+    deposit.deduction_notes = "; ".join(f"{d.reason} (₹{d.amount:,.0f})" for d in all_deds)[:255]
+    update_fields = ["deduction_amount", "deduction_notes"]
+    if deposit.deduction_amount >= deposit.amount and deposit.refund_amount == 0:
+        deposit.status = "Forfeited"
+        deposit.refunded_on = incurred_on
+        deposit.processed_by = actor
+        update_fields.extend(["status", "refunded_on", "processed_by"])
+    deposit.save(update_fields=update_fields)
+
+    notify_users(
+        recipients=_gate_stakeholders(deposit.student),
+        title=f"Deposit Deduction Logged: {deposit.receipt_no}",
+        message=(
+            f"₹{amt:,.2f} deducted for '{reason}' from {deposit.student.user.display_name}'s caution deposit. "
+            f"Remaining refundable balance: ₹{deposit.pending_refund_balance:,.2f}."
+        ),
+        category="fee",
+        link="/me/fees/",
+        actor=actor,
+    )
+    return ded
+
+
+@transaction.atomic
+def process_deposit_refund(deposit, refund_amount=None, refund_method="Bank Transfer", refund_reference="", refunded_on=None, actor=None):
+    """Process full or partial checkout refund/clearance on a SecurityDeposit."""
+    if deposit.status not in ("Held", "Partially Refunded"):
+        raise ValidationError(f"Deposit {deposit.receipt_no} is already closed ({deposit.status}).")
+    valid_methods = dict(PAYMENT_METHOD_CHOICES)
+    if refund_method not in valid_methods:
+        raise ValidationError("Select a valid refund payment method.")
+    refunded_on = refunded_on or date.today()
+    avail = deposit.pending_refund_balance
+
+    if refund_amount is None:
+        amt = avail
+    else:
+        amt = Decimal(str(refund_amount))
+
+    if amt < 0 or amt > avail:
+        raise ValidationError(f"Refund amount cannot exceed pending refundable balance of ₹{avail:,.2f}.")
+    if avail > 0 and amt == 0:
+        raise ValidationError("Enter a positive refund amount to settle available refundable balance.")
+
+    deposit.refund_amount = Decimal(deposit.refund_amount or 0) + amt
+    deposit.refund_method = refund_method
+    deposit.refund_reference = (refund_reference or "").strip()
+    deposit.refunded_on = refunded_on
+    deposit.processed_by = actor
+
+    if deposit.refund_amount == 0 and deposit.deduction_amount >= deposit.amount:
+        deposit.status = "Forfeited"
+    elif deposit.pending_refund_balance <= 0:
+        deposit.status = "Refunded"
+    else:
+        deposit.status = "Partially Refunded"
+
+    deposit.full_clean()
+    deposit.save()
+
+    notify_users(
+        recipients=_gate_stakeholders(deposit.student),
+        title=f"Caution Deposit {deposit.status}: {deposit.receipt_no}",
+        message=(
+            f"Clearance settled for {deposit.student.user.display_name}: Refunded ₹{deposit.refund_amount:,.2f} "
+            f"(Deductions: ₹{deposit.deduction_amount:,.2f}) via {deposit.refund_method or refund_method}."
+        ),
+        category="fee",
+        link="/me/fees/",
+        actor=actor,
+    )
+    return deposit
+
