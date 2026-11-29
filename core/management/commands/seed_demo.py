@@ -79,7 +79,14 @@ class Command(BaseCommand):
         random.seed(1)
         students = list(m.Student.objects.all())
         cur_month = date.today().strftime("%Y-%m")
-        for s in students:
+        admin_user = m.User.objects.filter(username="admin").first()
+        pay_modes = [
+            ("UPI", "UPI-2026-88412"),
+            ("Bank Transfer", "NEFT-904512"),
+            ("Cash", ""),
+            ("Cheque", "CHQ-441082"),
+        ]
+        for idx, s in enumerate(students):
             for back in range(1, 11):
                 m.Attendance.objects.create(student=s, date=date.today() - timedelta(days=back), status=random.choice("PPPPPPA"))
             rent = cfg.get_rent_for_room(s.room)
@@ -94,7 +101,14 @@ class Command(BaseCommand):
                 due_date=date.today() - timedelta(days=5),
             )
             if s.pk % 2:
-                m.Payment.objects.create(fee=fee, amount=(rent + food) if s.pk % 4 == 1 else rent, method="Cash")
+                p_method, p_ref = pay_modes[idx % len(pay_modes)]
+                m.Payment.objects.create(
+                    fee=fee,
+                    amount=(rent + food) if s.pk % 4 == 1 else rent,
+                    method=p_method,
+                    reference=p_ref,
+                    recorded_by=admin_user,
+                )
         m.Complaint.objects.create(student=students[0], title="Fan not working", description="The ceiling fan in my room makes noise and stops.")
         m.LeaveRequest.objects.create(student=students[1], from_date=date.today() + timedelta(days=2), to_date=date.today() + timedelta(days=4), reason="Family function")
         m.Announcement.objects.create(title="Welcome", body="Mess timings: breakfast 7:30, lunch 12:30, dinner 7:30.")
@@ -207,6 +221,65 @@ class Command(BaseCommand):
             requested_monthly_rent=cfg.rent_2_sharing,
             reason="Prefer sharing with batchmate",
             status="Pending",
+        )
+
+        # Sample Caution / Security Deposits & Checkout Clearance
+        from decimal import Decimal
+        from core.services import log_deposit_deduction, process_deposit_refund, record_security_deposit
+
+        dep_fy1 = record_security_deposit(
+            student=s_fy_1,
+            amount=Decimal("5000.00"),
+            paid_on=date.today() - timedelta(days=45),
+            payment_method="UPI",
+            reference="UPI-DEP-1001",
+            actor=fy_warden_user or warden_user,
+        )
+        dep_fy2 = record_security_deposit(
+            student=s_fy_2,
+            amount=Decimal("5000.00"),
+            paid_on=date.today() - timedelta(days=40),
+            payment_method="Cash",
+            reference="",
+            actor=fy_warden_user or warden_user,
+        )
+        log_deposit_deduction(
+            dep_fy2,
+            reason="Duplicate room key replacement",
+            amount=Decimal("350.00"),
+            incurred_on=date.today() - timedelta(days=5),
+            actor=fy_warden_user or warden_user,
+        )
+        dep_sr1 = record_security_deposit(
+            student=s_sr_1,
+            amount=Decimal("5000.00"),
+            paid_on=date.today() - timedelta(days=120),
+            payment_method="Bank Transfer",
+            reference="NEFT-DEP-2001",
+            actor=admin_user or warden_user,
+        )
+        dep_sr2 = record_security_deposit(
+            student=s_sr_2,
+            amount=Decimal("5000.00"),
+            paid_on=date.today() - timedelta(days=200),
+            payment_method="Cheque",
+            reference="CHQ-DEP-2002",
+            actor=admin_user or warden_user,
+        )
+        log_deposit_deduction(
+            dep_sr2,
+            reason="Wardrobe latch repair",
+            amount=Decimal("500.00"),
+            incurred_on=date.today() - timedelta(days=3),
+            actor=warden_user or admin_user,
+        )
+        process_deposit_refund(
+            dep_sr2,
+            refund_amount=Decimal("4500.00"),
+            refund_method="Bank Transfer",
+            refund_reference="UTR-REF-9021",
+            refunded_on=date.today() - timedelta(days=1),
+            actor=admin_user or warden_user,
         )
 
         self.stdout.write(self.style.SUCCESS("Demo data ready."))
