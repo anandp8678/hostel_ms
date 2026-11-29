@@ -11,8 +11,10 @@ from django.utils import timezone
 
 from .models import (
     CAPACITY_TO_ROOM_TYPE,
+    PAYMENT_METHOD_CHOICES,
     ROOM_TYPE_CAPACITY,
     Building,
+    DepositDeduction,
     Fee,
     FeeConfig,
     GatePass,
@@ -20,6 +22,7 @@ from .models import (
     Room,
     RoomAllocation,
     RoomChangeRequest,
+    SecurityDeposit,
     Student,
     User,
     VisitorLog,
@@ -685,15 +688,13 @@ def import_rooms_csv(rows, building=None):
 
 
 
-def calculate_student_monthly_fee(student, year, month, config=None):
+def calculate_student_monthly_fee(student, year, month, config=None, pro_rata=False):
     """
     Calculates monthly hostel and mess fee for a student.
-    - Room rent: tiered by sharing type (1/2/3 Sharing from config, or fallback rent if unallocated)
-    - Food charge: days_in_month * food_rate_per_day (default ₹130/day)
-    - Mess cut: checks consecutive absent days.
-      If absent for >= mess_cut_min_days (default 3 consecutive days),
-      reduces mess_cut_rate_per_day (default ₹130, food amount for one day).
-    All parameters are fully configurable via FeeConfig and editable by warden.
+    - When pro_rata=False (default): bills full calendar month tiered rent and food charges.
+    - When pro_rata=True: intersects the billing month with RoomAllocation.start_date..end_date
+      intervals and pro-rates both daily rent and food across active residence days.
+    - Mess cut: checks consecutive absent days >= mess_cut_min_days.
     """
     if config is None:
         config = FeeConfig.get_config()
@@ -701,6 +702,20 @@ def calculate_student_monthly_fee(student, year, month, config=None):
     _, num_days = calendar.monthrange(year, month)
     start_date = date(year, month, 1)
     end_date = date(year, month, num_days)
+
+    day_room_map = {}
+    if pro_rata:
+        allocs = list(
+            student.allocations.filter(start_date__lte=end_date)
+            .filter(Q(end_date__isnull=True) | Q(end_date__gte=start_date))
+            .select_related("room")
+            .order_by("start_date", "id")
+        )
+        for a in allocs:
+            ov_start = max(a.start_date, start_date)
+            ov_end = min(a.end_date or end_date, end_date)
+            for ord_day in range(ov_start.toordinal(), ov_end.toordinal() + 1):
+                day_room_map[date.fromordinal(ord_day)] = a.room
 
     # Attendance map for the month
     att_qs = student.attendance.filter(date__gte=start_date, date__lte=end_date)
@@ -716,8 +731,9 @@ def calculate_student_monthly_fee(student, year, month, config=None):
 
     for day_num in range(1, num_days + 1):
         cur_date = date(year, month, day_num)
+        in_residence = (cur_date in day_room_map) if pro_rata else True
         st = att_map.get(cur_date)
-        if st in absent_types:
+        if in_residence and st in absent_types:
             current_streak.append(cur_date)
         else:
             if current_streak:
@@ -739,10 +755,45 @@ def calculate_student_monthly_fee(student, year, month, config=None):
         mess_cut_days = sum(len(s) for s in qualifying_streaks)
 
     room_obj = student.room
-    rent_amount = Decimal(str(config.get_rent_for_room(room_obj)))
-    room_type_label = room_obj.room_type_label if room_obj else "Unallocated"
     food_rate = Decimal(str(config.food_rate_per_day))
-    food_amount = Decimal(str(round(Decimal(num_days) * food_rate, 2)))
+    full_rent_amount = Decimal(str(config.get_rent_for_room(room_obj)))
+
+    if pro_rata:
+        active_days = len(day_room_map)
+        if active_days > 0:
+            room_day_counts = {}
+            for rm in day_room_map.values():
+                room_day_counts[rm] = room_day_counts.get(rm, 0) + 1
+            rent_amount = sum(
+                (
+                    (Decimal(days_cnt) * Decimal(str(config.get_rent_for_room(rm))) / Decimal(num_days))
+                    for rm, days_cnt in room_day_counts.items()
+                ),
+                Decimal("0.00"),
+            ).quantize(Decimal("0.01"))
+            food_amount = (Decimal(active_days) * food_rate).quantize(Decimal("0.01"))
+            distinct_labels = {rm.room_type_label for rm in room_day_counts if rm is not None}
+            if len(distinct_labels) > 1:
+                room_type_label = "Mixed Tiers (Pro-Rata)"
+            elif len(distinct_labels) == 1:
+                room_type_label = next(iter(distinct_labels))
+            else:
+                room_type_label = "Unallocated"
+            first_d = min(day_room_map.keys())
+            last_d = max(day_room_map.keys())
+            stay_period_display = f"{first_d.strftime('%d %b')} - {last_d.strftime('%d %b')} ({active_days}/{num_days}d)"
+        else:
+            rent_amount = Decimal("0.00")
+            food_amount = Decimal("0.00")
+            room_type_label = room_obj.room_type_label if room_obj else "Unallocated"
+            stay_period_display = f"0/{num_days}d (No active allocation)"
+    else:
+        active_days = num_days
+        rent_amount = full_rent_amount
+        room_type_label = room_obj.room_type_label if room_obj else "Unallocated"
+        food_amount = Decimal(str(round(Decimal(num_days) * food_rate, 2)))
+        stay_period_display = f"Full Month ({num_days}/{num_days}d)"
+
     mess_cut_rate = Decimal(str(config.mess_cut_rate_per_day))
     mess_cut_amount = Decimal(str(round(Decimal(mess_cut_days) * mess_cut_rate, 2)))
     total_amount = max(Decimal("0.00"), rent_amount + food_amount - mess_cut_amount)
@@ -767,8 +818,13 @@ def calculate_student_monthly_fee(student, year, month, config=None):
         "month_str": f"{year:04d}-{month:02d}",
         "month_label": date(year, month, 1).strftime("%B %Y"),
         "num_days": num_days,
+        "pro_rata": bool(pro_rata),
+        "active_days": active_days,
+        "stay_period_display": stay_period_display,
+        "billing_mode_label": "Pro-Rata" if pro_rata else "Full Month",
         "room_type": room_type_label,
         "rent_amount": rent_amount,
+        "full_rent_amount": full_rent_amount,
         "food_rate": food_rate,
         "food_amount": food_amount,
         "total_absent_days": sum(len(s) for s in all_streaks),
