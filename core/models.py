@@ -613,17 +613,34 @@ class Fee(models.Model):
         return "Overdue" if self.due_date < date.today() else "Unpaid"
 
 
+PAYMENT_METHOD_CHOICES = [
+    ("Cash", "Cash"),
+    ("UPI", "UPI"),
+    ("Bank Transfer", "Bank Transfer"),
+    ("Cheque", "Cheque"),
+]
+
+
 class Payment(models.Model):
-    """A payment the warden records after receiving money (cash, bank transfer, etc.)."""
+    """A payment the warden records after receiving money (Cash, UPI, Bank Transfer, Cheque)."""
+    METHOD_CHOICES = PAYMENT_METHOD_CHOICES
+
     fee = models.ForeignKey(Fee, on_delete=models.CASCADE, related_name="payments")
     amount = models.DecimalField(max_digits=10, decimal_places=2)
     paid_on = models.DateField(default=date.today)
-    method = models.CharField(max_length=30, default="Cash")
+    method = models.CharField(max_length=30, choices=PAYMENT_METHOD_CHOICES, default="Cash")
     reference = models.CharField(max_length=60, blank=True)
     recorded_by = models.ForeignKey(User, null=True, on_delete=models.SET_NULL)
 
     class Meta:
-        ordering = ["-paid_on"]
+        ordering = ["-paid_on", "-id"]
+
+    def __str__(self):
+        return f"{self.receipt_no} · {self.fee.student} · ₹{self.amount} ({self.method})"
+
+    @property
+    def receipt_no(self):
+        return f"PAY-{self.pk:05d}" if self.pk else "PAY-NEW"
 
     def clean(self):
         if self.fee_id and self.amount is not None:
@@ -860,3 +877,88 @@ class RoomChangeRequest(models.Model):
                 raise ValidationError("Selected sharing type matches your current active room.")
             if RoomChangeRequest.objects.filter(student_id=self.student_id, status="Pending").exclude(pk=self.pk).exists():
                 raise ValidationError("You already have a pending room change request awaiting review.")
+
+
+class SecurityDeposit(models.Model):
+    """Admission caution / security deposit with checkout damage deductions and refund tracking."""
+
+    STATUS_CHOICES = [
+        ("Held", "Held"),
+        ("Partially Refunded", "Partially Refunded"),
+        ("Refunded", "Refunded"),
+        ("Forfeited", "Forfeited"),
+    ]
+
+    student = models.ForeignKey(Student, on_delete=models.CASCADE, related_name="security_deposits")
+    amount = models.DecimalField("Deposit Amount", max_digits=10, decimal_places=2, default=Decimal("5000.00"))
+    paid_on = models.DateField(default=date.today)
+    payment_method = models.CharField("Payment Method", max_length=30, choices=PAYMENT_METHOD_CHOICES, default="Cash")
+    reference = models.CharField("Receipt / Transaction Ref", max_length=60, blank=True)
+    deduction_amount = models.DecimalField("Total Deductions", max_digits=10, decimal_places=2, default=Decimal("0.00"))
+    deduction_notes = models.CharField("Deduction Remarks", max_length=255, blank=True)
+    status = models.CharField(max_length=25, choices=STATUS_CHOICES, default="Held")
+    refund_amount = models.DecimalField("Refunded Amount", max_digits=10, decimal_places=2, default=Decimal("0.00"))
+    refunded_on = models.DateField(null=True, blank=True)
+    refund_method = models.CharField("Refund Method", max_length=30, choices=PAYMENT_METHOD_CHOICES, blank=True)
+    refund_reference = models.CharField("Refund Reference", max_length=60, blank=True)
+    recorded_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    processed_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-paid_on", "-id"]
+
+    def __str__(self):
+        return f"{self.receipt_no} · {self.student} (₹{self.amount})"
+
+    @property
+    def receipt_no(self):
+        return f"DEP-{self.pk:04d}" if self.pk else "DEP-NEW"
+
+    @property
+    def refundable_balance(self):
+        return max(Decimal("0.00"), Decimal(self.amount or 0) - Decimal(self.deduction_amount or 0))
+
+    @property
+    def pending_refund_balance(self):
+        return max(Decimal("0.00"), self.refundable_balance - Decimal(self.refund_amount or 0))
+
+    def clean(self):
+        if self.amount is not None and self.amount <= 0:
+            raise ValidationError("Deposit amount must be greater than zero.")
+        if (self.deduction_amount or 0) < 0:
+            raise ValidationError("Deduction amount cannot be negative.")
+        if self.amount is not None and (self.deduction_amount or 0) > self.amount:
+            raise ValidationError("Total deductions cannot exceed the deposit amount.")
+        if (self.refund_amount or 0) < 0:
+            raise ValidationError("Refund amount cannot be negative.")
+        if (self.refund_amount or 0) > self.refundable_balance:
+            raise ValidationError(f"Refund amount cannot exceed refundable balance of ₹{self.refundable_balance}.")
+
+
+class DepositDeduction(models.Model):
+    """Itemized key loss, room damage, or checkout adjustment charged against a SecurityDeposit."""
+
+    deposit = models.ForeignKey(SecurityDeposit, on_delete=models.CASCADE, related_name="deductions")
+    reason = models.CharField(max_length=150)
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    incurred_on = models.DateField(default=date.today)
+    recorded_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["incurred_on", "id"]
+
+    def __str__(self):
+        return f"{self.deposit.receipt_no} · {self.reason} (-₹{self.amount})"
+
+    def clean(self):
+        if self.amount is None or self.amount <= 0:
+            raise ValidationError("Deduction amount must be greater than zero.")
+        if self.deposit_id and self.amount is not None:
+            existing = (
+                self.deposit.deductions.exclude(pk=self.pk).aggregate(t=Sum("amount"))["t"] or Decimal("0.00")
+            )
+            if existing + self.amount > self.deposit.amount:
+                avail = max(Decimal("0.00"), self.deposit.amount - existing)
+                raise ValidationError(f"Deduction exceeds remaining deposit limit (₹{avail} available).")
