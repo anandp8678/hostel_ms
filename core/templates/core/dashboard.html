@@ -424,10 +424,14 @@
         </li>
       </ul>
 
-      <div class="mt-auto">
-        <a href="{% url 'fees' %}" class="btn btn-sm btn-outline-primary w-100 fw-semibold">
+      <div class="mt-auto d-grid gap-2">
+        <a href="{% url 'fees' %}" class="btn btn-sm btn-outline-primary fw-semibold">
           Open Fee Management &rarr;
         </a>
+        <div class="d-flex gap-2">
+          <a href="{% url 'deposits_list' %}{% if active_building %}?building={{ active_building.code }}{% endif %}" class="btn btn-sm btn-outline-secondary flex-grow-1">Deposits{% if deposits_held_count %} ({{ deposits_held_count }}){% endif %}</a>
+          <a href="{% url 'collections_report' %}{% if active_building %}?building={{ active_building.code }}{% endif %}" class="btn btn-sm btn-outline-success flex-grow-1">Collections</a>
+        </div>
       </div>
     </div>
   </div>

@@ -1,5 +1,6 @@
 {% extends "core/base.html" %}
 {% block content %}
+{% include "core/_fee_tabs.html" with active_tab="fees" building_filter=building_filter %}
 
 <!-- Top Header & Primary Actions -->
 <div class="card p-4 mb-4 bg-white border-0 shadow-sm" style="background: linear-gradient(135deg, #ffffff 0%, #f4f8fd 100%);">

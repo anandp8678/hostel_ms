@@ -902,6 +902,21 @@
           <li class="list-group-item text-secondary py-3 text-center small">No fees assigned.</li>
         {% endfor %}
       </ul>
+      {% if security_deposits %}
+      <div class="card-footer bg-light py-2 border-top">
+        <div class="small fw-bold text-secondary mb-1">Caution / Security Deposits</div>
+        {% for dep in security_deposits %}
+          <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 small py-1 {% if not forloop.last %}border-bottom{% endif %}">
+            <div>
+              <b>{{ dep.receipt_no }}</b> &middot; ₹{{ dep.amount|floatformat:0 }}
+              {% if dep.deduction_amount > 0 %}<span class="text-danger">(-₹{{ dep.deduction_amount|floatformat:0 }} deducted)</span>{% endif %}
+              &middot; <span class="badge {% if dep.status == 'Refunded' %}text-bg-success{% elif dep.status == 'Forfeited' %}text-bg-danger{% else %}text-bg-warning text-dark{% endif %}">{{ dep.status }}</span>
+            </div>
+            <a href="{% url 'deposit_pdf' dep.pk %}" class="btn btn-sm btn-outline-danger py-0 px-2" style="font-size:0.72rem;">Clearance PDF</a>
+          </div>
+        {% endfor %}
+      </div>
+      {% endif %}
     </div>
   </div>
 

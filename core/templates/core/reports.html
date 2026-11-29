@@ -42,6 +42,8 @@
          class="btn btn-sm btn-danger fw-semibold">
         Pending Fees PDF
       </a>
+      <a href="{% url 'collections_report' %}{% if building_filter %}?building={{ building_filter }}{% endif %}" class="btn btn-sm btn-outline-success fw-semibold">Collections Register</a>
+      <a href="{% url 'deposits_list' %}{% if building_filter %}?building={{ building_filter }}{% endif %}" class="btn btn-sm btn-outline-secondary">Caution Deposits</a>
       <a href="{% url 'fees' %}{% if building_filter %}?building={{ building_filter }}{% endif %}" class="btn btn-sm btn-outline-primary">Full Fee Ledger</a>
     </div>
   </div>

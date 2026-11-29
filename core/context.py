@@ -5,7 +5,7 @@ def nav(request):
     if u.role in ("admin", "warden"):
         items = [("home", "Dashboard"), ("students", "Students"), ("rooms", "Rooms"), ("allocations", "Allocations"),
                  ("room_changes", "Room changes"), ("attendance", "Attendance"), ("leaves", "Leave requests"), ("gate_passes", "Gate passes"), ("visitors", "Visitors"),
-                 ("complaints", "Complaints"), ("menu_manage", "Meal menu"), ("fees", "Fees"), ("announcements", "Announcements"), ("reports", "Reports")]
+                 ("complaints", "Complaints"), ("menu_manage", "Meal menu"), ("fees", "Fees"), ("deposits_list", "Deposits"), ("collections_report", "Collections"), ("announcements", "Announcements"), ("reports", "Reports")]
         if u.role == "admin":
             items.insert(3, ("buildings", "Buildings"))
             items.append(("wardens", "Wardens"))

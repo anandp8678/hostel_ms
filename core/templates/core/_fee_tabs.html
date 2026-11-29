@@ -1,0 +1,18 @@
+<div class="d-flex flex-wrap gap-2 mb-3">
+  <a href="{% url 'fees' %}{% if building_filter %}?building={{ building_filter }}{% endif %}"
+     class="btn btn-sm {% if active_tab == 'fees' %}btn-navy fw-semibold{% else %}btn-outline-secondary{% endif %}">
+    Fee Ledger
+  </a>
+  <a href="{% url 'fees_calculate_monthly' %}{% if building_filter %}?building={{ building_filter }}{% endif %}"
+     class="btn btn-sm {% if active_tab == 'calculate' %}btn-navy fw-semibold{% else %}btn-outline-secondary{% endif %}">
+    Calculate Monthly Bills
+  </a>
+  <a href="{% url 'deposits_list' %}{% if building_filter %}?building={{ building_filter }}{% endif %}"
+     class="btn btn-sm {% if active_tab == 'deposits' %}btn-navy fw-semibold{% else %}btn-outline-secondary{% endif %}">
+    Caution Deposits
+  </a>
+  <a href="{% url 'collections_report' %}{% if building_filter %}?building={{ building_filter }}{% endif %}"
+     class="btn btn-sm {% if active_tab == 'collections' %}btn-navy fw-semibold{% else %}btn-outline-secondary{% endif %}">
+    Collections Register
+  </a>
+</div>

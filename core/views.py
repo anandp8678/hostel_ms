@@ -1572,6 +1572,9 @@ def home(request):
         pending_room_changes_count = m.RoomChangeRequest.objects.filter(
             status="Pending", student_id__in=scoped_student_ids
         ).count()
+        deposits_held_count = m.SecurityDeposit.objects.filter(
+            status__in=["Held", "Partially Refunded"], student_id__in=scoped_student_ids
+        ).count()
 
         # Today's menu
         today_menu = list(m.MealMenu.objects.filter(day=today.weekday()))
@@ -1634,6 +1637,7 @@ def home(request):
             pending_gate_passes_count=pending_gate_passes_count,
             active_visitors_count=active_visitors_count,
             pending_room_changes_count=pending_room_changes_count,
+            deposits_held_count=deposits_held_count,
             total_fee_amount=total_fee_amount,
             total_paid_amount=total_paid_amount,
             total_balance_amount=total_balance_amount,
@@ -1783,6 +1787,7 @@ def overview(s, user):
     )
     for rc in recent_room_changes:
         rc.status_badge = badge(rc.status)
+    security_deposits = list(s.security_deposits.prefetch_related("deductions"))
 
     return dict(
         s=s,
@@ -1809,6 +1814,7 @@ def overview(s, user):
         active_gate_pass=active_gate_pass,
         recent_visitors=recent_visitors,
         recent_room_changes=recent_room_changes,
+        security_deposits=security_deposits,
         fees=fees,
         wardens=wardens,
         notices=notices,
@@ -4519,7 +4525,20 @@ def my_fees(request):
             pills.append(f'<a href="?child={c.pk}" class="btn btn-sm {active_cls} me-2">{c.user.display_name}</a>')
         child_switcher = f'<div class="mb-3 d-flex align-items-center gap-2"><span class="small fw-semibold text-secondary">Select Ward:</span> {"".join(pills)}</div>'
 
-    note_text = f'Hostel fees must be settled before due date. A late fine of ₹300 is charged for every 5 days past due. <a class="btn btn-sm btn-outline-danger ms-2" href="{export_url}">Export All Fees PDF</a>'
+    dep = s.security_deposits.prefetch_related("deductions").first()
+    dep_html = ""
+    if dep:
+        dep_url = reverse("deposit_pdf", args=[dep.pk])
+        dep_html = (
+            f'<div class="mt-2 pt-2 border-top small"><b>Caution Deposit {dep.receipt_no}:</b> '
+            f'₹{dep.amount:,.2f} (Deductions: ₹{dep.deduction_amount:,.2f} &middot; Refunded: ₹{dep.refund_amount:,.2f} &middot; Status: <b>{dep.status}</b>) '
+            f'<a class="btn btn-sm btn-outline-danger py-0 px-2 ms-1" href="{dep_url}">Clearance PDF</a></div>'
+        )
+
+    note_text = (
+        f'Hostel fees must be settled before due date. A late fine of ₹300 is charged for every 5 days past due. '
+        f'<a class="btn btn-sm btn-outline-danger ms-2" href="{export_url}">Export All Fees PDF</a>{dep_html}'
+    )
     note = format_html('{}{}', mark_safe(child_switcher), mark_safe(note_text)) if child_switcher else format_html('{}', mark_safe(note_text))
 
     title = f"Fees & Mess Bill Breakdown · {s.user.display_name} ({s.roll_no})" if u.role == "parent" else "Fees & Mess Bill Breakdown"
