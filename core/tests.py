@@ -16,6 +16,7 @@ from core.models import (
     Attendance,
     Building,
     Complaint,
+    DepositDeduction,
     Fee,
     FeeConfig,
     GatePass,
@@ -23,9 +24,11 @@ from core.models import (
     MealMenu,
     Notification,
     Parent,
+    Payment,
     Room,
     RoomAllocation,
     RoomChangeRequest,
+    SecurityDeposit,
     Student,
     User,
     VisitorLog,
@@ -42,6 +45,7 @@ from core.services import (
     import_rooms_csv,
     import_rows,
     onboard_student,
+    transfer_student_room,
 )
 
 
@@ -3755,3 +3759,306 @@ class PromotionTransferAndRoomChangeTests(TestCase):
         self.assertEqual(dash.status_code, 200)
         self.assertContains(dash, "room change")
         self.assertContains(dash, reverse("students_promote"))
+
+
+class FinancialUpgradesTests(TestCase):
+    def setUp(self):
+        self.b1, _ = Building.objects.get_or_create(
+            code="B1",
+            defaults={
+                "name": "First Year Block",
+                "description": "Dedicated 1st-year block",
+                "allowed_years": "1",
+                "is_first_year_only": True,
+            },
+        )
+        self.b2, _ = Building.objects.get_or_create(
+            code="B2",
+            defaults={
+                "name": "Senior Block",
+                "description": "Senior block",
+                "allowed_years": "2,3,4",
+                "is_first_year_only": False,
+            },
+        )
+        self.cfg = FeeConfig.get_config()
+        self.cfg.rent_1_sharing = Decimal("3000.00")
+        self.cfg.rent_2_sharing = Decimal("2000.00")
+        self.cfg.rent_3_sharing = Decimal("1500.00")
+        self.cfg.food_rate_per_day = Decimal("100.00")
+        self.cfg.mess_cut_rate_per_day = Decimal("100.00")
+        self.cfg.save()
+
+        self.admin_u = User.objects.create_superuser(
+            username="fin_admin", password="Pass@1234", role="admin", first_name="Fin", last_name="Admin"
+        )
+        self.head_warden = User.objects.create_user(
+            username="fin_warden", password="Pass@1234", role="warden", is_staff=True, first_name="Head", last_name="Warden"
+        )
+        self.fy_warden = User.objects.create_user(
+            username="fin_fywarden",
+            password="Pass@1234",
+            role="warden",
+            is_staff=True,
+            assigned_building=self.b1,
+            first_name="First",
+            last_name="Warden",
+        )
+
+        self.r_b1_2s = Room.objects.create(building=self.b1, block="G", number="601", room_type="2_sharing")
+        self.r_b2_3s = Room.objects.create(building=self.b2, block="1", number="602", room_type="3_sharing")
+        self.r_b2_1s = Room.objects.create(building=self.b2, block="1", number="603", room_type="1_sharing")
+
+        self.p1_u = User.objects.create_user(
+            username="fin_p1", password="Pass@1234", role="parent", phone="9812001100", first_name="Suresh", last_name="Rao"
+        )
+        self.p1 = Parent.objects.create(user=self.p1_u)
+        self.s1_u = User.objects.create_user(
+            username="fin_s1", password="Pass@1234", role="student", phone="9800221100", first_name="Neha", last_name="Rao"
+        )
+        self.s1 = Student.objects.create(
+            user=self.s1_u, roll_no="FN101", course="B.Tech CSE", year_of_study=1, parent=self.p1
+        )
+        RoomAllocation.objects.create(student=self.s1, room=self.r_b1_2s, start_date=date(2026, 11, 16))
+
+        self.p2_u = User.objects.create_user(
+            username="fin_p2", password="Pass@1234", role="parent", phone="9812002200", first_name="Meera", last_name="Iyer"
+        )
+        self.p2 = Parent.objects.create(user=self.p2_u)
+        self.s2_u = User.objects.create_user(
+            username="fin_s2", password="Pass@1234", role="student", phone="9800222200", first_name="Arjun", last_name="Iyer"
+        )
+        self.s2 = Student.objects.create(
+            user=self.s2_u, roll_no="FN201", course="B.Tech ECE", year_of_study=2, parent=self.p2
+        )
+        RoomAllocation.objects.create(
+            student=self.s2, room=self.r_b2_3s, start_date=date(2026, 10, 1), end_date=date(2026, 11, 10)
+        )
+
+        self.s3_u = User.objects.create_user(
+            username="fin_s3", password="Pass@1234", role="student", phone="9800223300", first_name="Vikram", last_name="Das"
+        )
+        self.s3 = Student.objects.create(
+            user=self.s3_u, roll_no="FN202", course="B.Tech ME", year_of_study=3
+        )
+        RoomAllocation.objects.create(
+            student=self.s3, room=self.r_b2_3s, start_date=date(2026, 11, 1), end_date=date(2026, 11, 15)
+        )
+        RoomAllocation.objects.create(
+            student=self.s3, room=self.r_b2_1s, start_date=date(2026, 11, 16)
+        )
+
+    def test_pro_rata_billing_join_vacate_and_mid_month_transfer(self):
+        # 1. Joined Nov 16 -> 15 active days out of 30 (rent 15/30 * 2000 = 1000.00, food 15 * 100 = 1500.00)
+        calc_join = calculate_student_monthly_fee(self.s1, 2026, 11, config=self.cfg, pro_rata=True)
+        self.assertEqual(calc_join["active_days"], 15)
+        self.assertEqual(calc_join["rent_amount"], Decimal("1000.00"))
+        self.assertEqual(calc_join["food_amount"], Decimal("1500.00"))
+        self.assertEqual(calc_join["total_amount"], Decimal("2500.00"))
+
+        # Full month mode (default) preserves full 30-day bill
+        calc_full = calculate_student_monthly_fee(self.s1, 2026, 11, config=self.cfg, pro_rata=False)
+        self.assertEqual(calc_full["active_days"], 30)
+        self.assertEqual(calc_full["rent_amount"], Decimal("2000.00"))
+        self.assertEqual(calc_full["food_amount"], Decimal("3000.00"))
+
+        # 2. Vacated Nov 10 -> 10 active days out of 30 in 3 Sharing (10/30 * 1500 = 500.00)
+        calc_vac = calculate_student_monthly_fee(self.s2, 2026, 11, config=self.cfg, pro_rata=True)
+        self.assertEqual(calc_vac["active_days"], 10)
+        self.assertEqual(calc_vac["rent_amount"], Decimal("500.00"))
+        self.assertEqual(calc_vac["food_amount"], Decimal("1000.00"))
+
+        # 3. Mid-month tier switch (15d @ 3 Sharing 1500 + 15d @ 1 Sharing 3000 = 750 + 1500 = 2250.00)
+        calc_switch = calculate_student_monthly_fee(self.s3, 2026, 11, config=self.cfg, pro_rata=True)
+        self.assertEqual(calc_switch["active_days"], 30)
+        self.assertEqual(calc_switch["rent_amount"], Decimal("2250.00"))
+        self.assertEqual(calc_switch["food_amount"], Decimal("3000.00"))
+
+        # 4. UI toggle & bill generation in /fees/calculate/?mode=pro_rata
+        c = Client()
+        c.force_login(self.fy_warden)
+        get_pr = c.get(reverse("fees_calculate_monthly") + "?month=2026-11&mode=pro_rata")
+        self.assertEqual(get_pr.status_code, 200)
+        self.assertContains(get_pr, "16 Nov - 30 Nov (15/30d)")
+
+        c.post(
+            reverse("fees_calculate_monthly"),
+            {
+                "save_fees": "1",
+                "mode": "pro_rata",
+                "month": "2026-11",
+                "title": "Pro-Rata November Fee",
+                "due_date": "2026-12-05",
+                "selected_students": [str(self.s1.pk)],
+                f"rent_{self.s1.pk}": "1000.00",
+                f"food_{self.s1.pk}": "1500.00",
+                f"mess_days_{self.s1.pk}": "0",
+                f"mess_cut_{self.s1.pk}": "0.00",
+                f"total_{self.s1.pk}": "2500.00",
+            },
+            follow=True,
+        )
+        fee = Fee.objects.get(student=self.s1, month="2026-11")
+        self.assertEqual(fee.rent_amount, Decimal("1000.00"))
+        self.assertEqual(fee.food_amount, Decimal("1500.00"))
+        self.assertIn("Pro-Rata", fee.notes)
+
+    def test_caution_deposit_deductions_refund_clearance_pdf_and_isolation(self):
+        c_fy = Client()
+        c_fy.force_login(self.fy_warden)
+
+        # Record admission deposit for B1 resident s1
+        rec = c_fy.post(
+            reverse("deposits_list"),
+            {
+                "student": str(self.s1.pk),
+                "amount": "5000.00",
+                "paid_on": date.today().isoformat(),
+                "payment_method": "UPI",
+                "reference": "UPI-DEP-100",
+            },
+            follow=True,
+        )
+        self.assertEqual(rec.status_code, 200)
+        dep = SecurityDeposit.objects.get(student=self.s1)
+        self.assertEqual(dep.status, "Held")
+        self.assertEqual(dep.pending_refund_balance, Decimal("5000.00"))
+
+        # Log deduction: key loss ₹400
+        c_fy.post(
+            reverse("deposit_deduct", args=[dep.pk]),
+            {"reason": "Room key loss", "amount": "400.00", "incurred_on": date.today().isoformat()},
+            follow=True,
+        )
+        dep.refresh_from_db()
+        self.assertEqual(dep.deduction_amount, Decimal("400.00"))
+        self.assertEqual(dep.pending_refund_balance, Decimal("4600.00"))
+        self.assertEqual(DepositDeduction.objects.filter(deposit=dep).count(), 1)
+
+        # Over-deduction rejected safely
+        c_fy.post(
+            reverse("deposit_deduct", args=[dep.pk]),
+            {"reason": "Excess", "amount": "4700.00", "incurred_on": date.today().isoformat()},
+            follow=True,
+        )
+        dep.refresh_from_db()
+        self.assertEqual(dep.deduction_amount, Decimal("400.00"))
+
+        # Process refund clearance ₹4,600 via Bank Transfer
+        c_fy.post(
+            reverse("deposit_refund", args=[dep.pk]),
+            {
+                "refund_amount": "4600.00",
+                "refund_method": "Bank Transfer",
+                "refund_reference": "UTR-77788",
+                "refunded_on": date.today().isoformat(),
+            },
+            follow=True,
+        )
+        dep.refresh_from_db()
+        self.assertEqual(dep.status, "Refunded")
+        self.assertEqual(dep.refund_amount, Decimal("4600.00"))
+        self.assertEqual(dep.pending_refund_balance, Decimal("0.00"))
+        self.assertTrue(Notification.objects.filter(recipient=self.p1_u, category="fee").exists())
+
+        # Clearance Receipt PDF accessible to authorized users & blocked across users/buildings
+        for ok_u in (self.fy_warden, self.admin_u, self.s1_u, self.p1_u):
+            cu = Client()
+            cu.force_login(ok_u)
+            pdf = cu.get(reverse("deposit_pdf", args=[dep.pk]))
+            self.assertEqual(pdf.status_code, 200)
+            self.assertEqual(pdf["Content-Type"], "application/pdf")
+            self.assertTrue(pdf.content.startswith(b"%PDF"))
+
+        for bad_u in (self.s2_u, self.p2_u):
+            cu = Client()
+            cu.force_login(bad_u)
+            self.assertEqual(cu.get(reverse("deposit_pdf", args=[dep.pk])).status_code, 403)
+
+        # Student /me/fees/ shows caution deposit Clearance PDF link
+        c_s1 = Client()
+        c_s1.force_login(self.s1_u)
+        self.assertContains(c_s1.get(reverse("my_fees")), dep.receipt_no)
+
+        # B2 deposit isolated from FY Warden
+        dep_b2 = SecurityDeposit.objects.create(student=self.s3, amount=Decimal("5000.00"), payment_method="Cash")
+        self.assertNotContains(c_fy.get(reverse("deposits_list")), dep_b2.receipt_no)
+        self.assertEqual(c_fy.get(reverse("deposit_pdf", args=[dep_b2.pk])).status_code, 403)
+        self.assertEqual(c_fy.post(reverse("deposit_deduct", args=[dep_b2.pk]), {"reason": "x", "amount": "100"}).status_code, 403)
+        self.assertEqual(c_fy.post(reverse("deposit_refund", args=[dep_b2.pk]), {"refund_amount": "5000"}).status_code, 403)
+
+    def test_structured_payment_receipt_pdf_and_collections_register_csv_pdf(self):
+        from core.forms import PaymentForm
+        bad_pf = PaymentForm(data={"amount": "500.00", "paid_on": date.today().isoformat(), "method": "Crypto", "reference": "x"})
+        self.assertFalse(bad_pf.is_valid())
+        self.assertIn("method", bad_pf.errors)
+
+        fee_b1 = Fee.objects.create(student=self.s1, title="Nov 2026 Rent", amount=Decimal("3000.00"), due_date=date.today() + timedelta(days=5))
+        fee_b2 = Fee.objects.create(student=self.s3, title="Nov 2026 Rent Senior", amount=Decimal("4000.00"), due_date=date.today() + timedelta(days=5))
+
+        c_fy = Client()
+        c_fy.force_login(self.fy_warden)
+        today_iso = date.today().isoformat()
+
+        c_fy.post(
+            reverse("payment_new", args=[fee_b1.pk]),
+            {"amount": "1500.00", "paid_on": today_iso, "method": "UPI", "reference": "UPI-5511"},
+            follow=True,
+        )
+        c_fy.post(
+            reverse("payment_new", args=[fee_b1.pk]),
+            {"amount": "1500.00", "paid_on": today_iso, "method": "Bank Transfer", "reference": "NEFT-6622"},
+            follow=True,
+        )
+        pay1 = Payment.objects.get(fee=fee_b1, method="UPI")
+        pay2 = Payment.objects.get(fee=fee_b1, method="Bank Transfer")
+        pay_b2 = Payment.objects.create(fee=fee_b2, amount=Decimal("2000.00"), paid_on=date.today(), method="Cash", reference="CASH-B2", recorded_by=self.head_warden)
+
+        self.assertEqual(pay1.receipt_no, f"PAY-{pay1.pk:05d}")
+        self.assertTrue(Notification.objects.filter(recipient=self.p1_u, category="fee", title__contains=pay1.receipt_no).exists())
+
+        # Individual Payment Receipt PDF access & 403 isolation
+        for ok_u in (self.fy_warden, self.admin_u, self.s1_u, self.p1_u):
+            cu = Client()
+            cu.force_login(ok_u)
+            rec = cu.get(reverse("payment_pdf", args=[pay1.pk]))
+            self.assertEqual(rec.status_code, 200)
+            self.assertEqual(rec["Content-Type"], "application/pdf")
+            self.assertTrue(rec.content.startswith(b"%PDF"))
+
+        for bad_u in (self.s2_u, self.p2_u):
+            cu = Client()
+            cu.force_login(bad_u)
+            self.assertEqual(cu.get(reverse("payment_pdf", args=[pay1.pk])).status_code, 403)
+        self.assertEqual(c_fy.get(reverse("payment_pdf", args=[pay_b2.pk])).status_code, 403)
+
+        # Collection Register daily filter & payment method filter
+        reg_daily = c_fy.get(f"{reverse('collections_report')}?period=daily&date={today_iso}")
+        self.assertEqual(reg_daily.status_code, 200)
+        self.assertContains(reg_daily, "UPI-5511")
+        self.assertContains(reg_daily, "NEFT-6622")
+        self.assertNotContains(reg_daily, "CASH-B2")  # B1 warden isolated from B2
+
+        reg_upi = c_fy.get(f"{reverse('collections_report')}?period=daily&date={today_iso}&method=UPI")
+        self.assertEqual(reg_upi.status_code, 200)
+        self.assertContains(reg_upi, "UPI-5511")
+        self.assertNotContains(reg_upi, "NEFT-6622")
+
+        # CSV and PDF Collection Register exports
+        csv_resp = c_fy.get(f"{reverse('collections_report')}?period=daily&date={today_iso}&method=UPI&export=csv")
+        self.assertEqual(csv_resp.status_code, 200)
+        self.assertEqual(csv_resp["Content-Type"], "text/csv")
+        self.assertIn("UPI-5511", csv_resp.content.decode("utf-8"))
+        self.assertNotIn("NEFT-6622", csv_resp.content.decode("utf-8"))
+
+        pdf_resp = c_fy.get(f"{reverse('collections_report')}?period=daily&date={today_iso}&export=pdf")
+        self.assertEqual(pdf_resp.status_code, 200)
+        self.assertEqual(pdf_resp["Content-Type"], "application/pdf")
+        self.assertTrue(pdf_resp.content.startswith(b"%PDF"))
+
+    def test_seed_demo_financial_upgrades(self):
+        call_command("seed_demo")
+        self.assertTrue(Payment.objects.filter(method="UPI").exists())
+        self.assertTrue(SecurityDeposit.objects.filter(status="Held").exists())
+        self.assertTrue(SecurityDeposit.objects.filter(status="Refunded").exists())
+        self.assertTrue(DepositDeduction.objects.exists())
