@@ -414,6 +414,16 @@ class PaymentForm(MF):
     class Meta:
         model = m.Payment
         fields = ["amount", "paid_on", "method", "reference"]
+        labels = {
+            "amount": "Amount Received (₹)",
+            "paid_on": "Payment Date",
+            "method": "Payment Method",
+            "reference": "Transaction / UTR / Cheque Reference",
+        }
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.fields["reference"].widget.attrs["placeholder"] = "e.g. UPI-43219876, NEFT Ref, or Cheque No."
 
 
 class WardenForm(BS, forms.Form):
@@ -665,3 +675,82 @@ class RoomChangeRequestForm(MF):
 
         self.fields["requested_room_type"].choices = choices
         self.fields["reason"].widget.attrs["placeholder"] = "e.g. Prefer single study space (1 Sharing) or budget 3 Sharing"
+
+
+class SecurityDepositForm(BS, DateMixin, forms.Form):
+    student = forms.ModelChoiceField(
+        queryset=m.Student.objects.none(),
+        label="Resident Student",
+    )
+    amount = forms.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        min_value=1,
+        initial="5000.00",
+        label="Deposit Amount (₹)",
+    )
+    paid_on = forms.DateField(initial=date.today, label="Deposit Date")
+    payment_method = forms.ChoiceField(
+        choices=m.PAYMENT_METHOD_CHOICES,
+        initial="Cash",
+        label="Payment Mode",
+    )
+    reference = forms.CharField(
+        max_length=60,
+        required=False,
+        label="Transaction / Receipt Ref",
+    )
+
+    def __init__(self, *a, **k):
+        scoped_building = k.pop("building", None)
+        super().__init__(*a, **k)
+        qs = m.Student.objects.filter(is_active=True).select_related("user")
+        if scoped_building is not None:
+            allowed = scoped_building.allowed_years_list
+            scoped_ids = [
+                s.pk for s in qs
+                if (s.room and s.room.building_id == scoped_building.pk)
+                or (not s.room and (s.year_of_study == 1 if scoped_building.is_first_year_only else s.year_of_study in allowed))
+            ]
+            qs = qs.filter(pk__in=scoped_ids)
+        self.fields["student"].queryset = qs
+        self.fields["reference"].widget.attrs["placeholder"] = "Optional UPI / NEFT / Receipt ref"
+
+
+class DepositDeductionForm(MF):
+    class Meta:
+        model = m.DepositDeduction
+        fields = ["reason", "amount", "incurred_on"]
+        labels = {
+            "reason": "Deduction Reason (Damage / Key Loss)",
+            "amount": "Deduction Amount (₹)",
+            "incurred_on": "Date Incurred",
+        }
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.fields["reason"].widget.attrs["placeholder"] = "e.g. Key replacement / Room wall damage"
+
+
+class DepositRefundForm(BS, DateMixin, forms.Form):
+    refund_amount = forms.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        min_value=0,
+        label="Clearance Refund Amount (₹)",
+    )
+    refund_method = forms.ChoiceField(
+        choices=m.PAYMENT_METHOD_CHOICES,
+        initial="Bank Transfer",
+        label="Refund Mode",
+    )
+    refund_reference = forms.CharField(
+        max_length=60,
+        required=False,
+        label="UTR / Cheque / Voucher Ref",
+    )
+    refunded_on = forms.DateField(initial=date.today, label="Clearance Date")
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.fields["refund_reference"].widget.attrs["placeholder"] = "Bank transfer UTR, Cheque no., or Cash voucher"
