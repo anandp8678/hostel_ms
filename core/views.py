@@ -20,13 +20,19 @@ from django.views.decorators.http import require_POST
 
 from . import forms as f
 from . import models as m
-from .pdf_services import generate_fee_invoice_pdf, generate_fees_report_pdf, generate_gate_pass_pdf
+from .pdf_services import (
+    generate_deposit_clearance_pdf,
+    generate_fee_invoice_pdf,
+    generate_fees_report_pdf,
+    generate_gate_pass_pdf,
+)
 from .services import (
     approve_room_change_request,
     bulk_create_rooms,
     bulk_create_rooms_floors,
     execute_academic_promotion,
     find_building,
+    log_deposit_deduction,
     log_visitor_checkin,
     parse_year,
     bulk_create_rooms_from_list,
@@ -42,6 +48,8 @@ from .services import (
     perform_gate_checkout,
     perform_visitor_checkout,
     preview_academic_promotion,
+    process_deposit_refund,
+    record_security_deposit,
     reject_room_change_request,
     scoped_staff_for_student,
     submit_room_change_request,
@@ -895,6 +903,171 @@ def fee_invoice_pdf(request, pk):
 
     pdf_bytes = generate_fee_invoice_pdf(fee, current_user=u)
     filename = f"fee_receipt_{fee.student.roll_no}_{fee.pk}.pdf"
+    resp = HttpResponse(pdf_bytes, content_type="application/pdf")
+    resp["Content-Disposition"] = f'attachment; filename="{filename}"'
+    return resp
+
+
+@staff
+def deposits_list(request):
+    """Building-scoped caution/security deposit ledger with deduction logging & refund clearance."""
+    buildings, active_building, is_building_locked = _get_building_scope(request)
+    form = f.SecurityDepositForm(request.POST or None, building=active_building)
+
+    if request.method == "POST" and form.is_valid():
+        d = form.cleaned_data
+        _assert_building_access(request, student=d["student"])
+        try:
+            dep = record_security_deposit(
+                student=d["student"],
+                amount=d["amount"],
+                paid_on=d["paid_on"],
+                payment_method=d["payment_method"],
+                reference=d.get("reference", ""),
+                actor=request.user,
+            )
+            messages.success(request, f"Recorded caution deposit {dep.receipt_no} (₹{dep.amount:,.2f}) for {dep.student.user.display_name}.")
+            dest = reverse("deposits_list")
+            if active_building and not is_building_locked:
+                dest += f"?building={active_building.code}"
+            return redirect(dest)
+        except ValidationError as e:
+            form.add_error(None, getattr(e, "messages", [str(e)])[0])
+
+    status_filter = (request.GET.get("status") or "").strip()
+    q = (request.GET.get("q") or "").strip()
+
+    all_deposits = list(
+        m.SecurityDeposit.objects.select_related("student__user", "recorded_by", "processed_by")
+        .prefetch_related(
+            "deductions",
+            Prefetch("student__allocations", queryset=m.RoomAllocation.objects.filter(end_date__isnull=True).select_related("room__building")),
+        )
+    )
+    if active_building:
+        all_deposits = [dep for dep in all_deposits if _student_matches_building(dep.student, active_building)]
+
+    total_count = len(all_deposits)
+    held_count = sum(1 for d in all_deposits if d.status in ("Held", "Partially Refunded"))
+    refunded_count = sum(1 for d in all_deposits if d.status in ("Refunded", "Forfeited"))
+    total_deposited = sum((d.amount for d in all_deposits), Decimal("0.00"))
+    total_deductions = sum((d.deduction_amount for d in all_deposits), Decimal("0.00"))
+    total_refunded = sum((d.refund_amount for d in all_deposits), Decimal("0.00"))
+    total_pending_refund = sum((d.pending_refund_balance for d in all_deposits if d.status in ("Held", "Partially Refunded")), Decimal("0.00"))
+
+    deposits = all_deposits
+    if status_filter in ("Held", "Partially Refunded", "Refunded", "Forfeited"):
+        deposits = [d for d in deposits if d.status == status_filter]
+    if q:
+        ql = q.lower()
+        deposits = [
+            d for d in deposits
+            if ql in d.receipt_no.lower()
+            or ql in d.student.user.display_name.lower()
+            or ql in d.student.roll_no.lower()
+            or ql in (d.reference or "").lower()
+        ]
+
+    return show(
+        request,
+        "deposits_list",
+        form=form,
+        deposits=deposits,
+        total_count=total_count,
+        held_count=held_count,
+        refunded_count=refunded_count,
+        total_deposited=total_deposited,
+        total_deductions=total_deductions,
+        total_refunded=total_refunded,
+        total_pending_refund=total_pending_refund,
+        filter_status=status_filter,
+        filter_q=q,
+        buildings=buildings,
+        active_building=active_building,
+        is_building_locked=is_building_locked,
+        building_filter=active_building.code if active_building else "",
+        payment_method_choices=m.PAYMENT_METHOD_CHOICES,
+        today=date.today(),
+    )
+
+
+@staff
+@require_POST
+def deposit_deduct(request, pk):
+    dep = get_object_or_404(m.SecurityDeposit.objects.select_related("student__user", "student__parent__user"), pk=pk)
+    _assert_building_access(request, student=dep.student)
+    next_url = request.POST.get("next") or "deposits_list"
+    reason = (request.POST.get("reason") or "").strip()
+    raw_amt = (request.POST.get("amount") or "").strip()
+    inc_date = parse_date((request.POST.get("incurred_on") or "").strip()) or date.today()
+    try:
+        amt = Decimal(raw_amt)
+    except Exception:
+        messages.error(request, "Please enter a valid deduction amount.")
+        return redirect(next_url)
+
+    try:
+        log_deposit_deduction(dep, reason=reason, amount=amt, incurred_on=inc_date, actor=request.user)
+        messages.success(request, f"Logged ₹{amt:,.2f} deduction against {dep.receipt_no}.")
+    except ValidationError as e:
+        messages.error(request, getattr(e, "messages", [str(e)])[0])
+    return redirect(next_url)
+
+
+@staff
+@require_POST
+def deposit_refund(request, pk):
+    dep = get_object_or_404(m.SecurityDeposit.objects.select_related("student__user", "student__parent__user"), pk=pk)
+    _assert_building_access(request, student=dep.student)
+    next_url = request.POST.get("next") or "deposits_list"
+    raw_amt = (request.POST.get("refund_amount") or "").strip()
+    ref_method = (request.POST.get("refund_method") or "Bank Transfer").strip()
+    ref_ref = (request.POST.get("refund_reference") or "").strip()
+    ref_date = parse_date((request.POST.get("refunded_on") or "").strip()) or date.today()
+    try:
+        amt = Decimal(raw_amt) if raw_amt != "" else None
+    except Exception:
+        messages.error(request, "Please enter a valid refund amount.")
+        return redirect(next_url)
+
+    try:
+        process_deposit_refund(
+            dep,
+            refund_amount=amt,
+            refund_method=ref_method,
+            refund_reference=ref_ref,
+            refunded_on=ref_date,
+            actor=request.user,
+        )
+        messages.success(request, f"Processed clearance settlement ({dep.status}) for {dep.receipt_no}.")
+    except ValidationError as e:
+        messages.error(request, getattr(e, "messages", [str(e)])[0])
+    return redirect(next_url)
+
+
+@login_required
+def deposit_clearance_pdf(request, pk):
+    """Download official Caution Deposit & Checkout Clearance Receipt PDF."""
+    dep = get_object_or_404(
+        m.SecurityDeposit.objects.select_related("student__user", "student__parent__user", "recorded_by", "processed_by")
+        .prefetch_related("deductions"),
+        pk=pk,
+    )
+    u = request.user
+    if u.role in STAFF:
+        _assert_building_access(request, student=dep.student)
+    elif u.role == "student":
+        if dep.student.user_id != u.pk:
+            raise PermissionDenied
+    elif u.role == "parent":
+        p = getattr(u, "parent", None)
+        if not p or dep.student not in p.children.all():
+            raise PermissionDenied
+    else:
+        raise PermissionDenied
+
+    pdf_bytes = generate_deposit_clearance_pdf(dep, current_user=u)
+    filename = f"deposit_clearance_{dep.student.roll_no}_{dep.receipt_no}.pdf"
     resp = HttpResponse(pdf_bytes, content_type="application/pdf")
     resp["Content-Disposition"] = f'attachment; filename="{filename}"'
     return resp
