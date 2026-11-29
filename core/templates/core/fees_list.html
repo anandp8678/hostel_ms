@@ -199,7 +199,16 @@
               {% if fee.fine_amount > 0 %}+₹{{ fee.fine_amount }} ({{ fee.overdue_days }}d){% elif fee.fine_waived %}Waived{% else %}&mdash;{% endif %}
             </td>
             <td class="text-end fw-bold">₹{{ fee.amount }}</td>
-            <td class="text-end text-success">₹{{ fee.paid }}</td>
+            <td class="text-end text-success">
+              ₹{{ fee.paid }}
+              {% for p in fee.payments.all %}
+                <div class="mt-1">
+                  <a href="{% url 'payment_pdf' p.pk %}" class="badge text-bg-light border text-danger text-decoration-none" title="Download {{ p.receipt_no }} ({{ p.method }}) Receipt PDF">
+                    {{ p.receipt_no }} &middot; {{ p.method }}
+                  </a>
+                </div>
+              {% endfor %}
+            </td>
             <td class="text-end fw-bold {% if fee.balance > 0 %}text-danger{% else %}text-success{% endif %}">₹{{ fee.balance }}</td>
             <td>{{ fee.due_date|date:"d M Y" }}</td>
             <td>

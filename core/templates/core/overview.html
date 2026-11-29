@@ -890,7 +890,12 @@
               <span class="badge {% if x.balance == 0 %}text-bg-success{% else %}text-bg-warning text-dark{% endif %} mb-1 d-block">
                 {{ x.status }} (Bal: ₹{{ x.balance }})
               </span>
-              <a href="{% url 'fee_pdf' x.pk %}" class="btn btn-sm btn-outline-danger py-0 px-2" style="font-size: 0.72rem;">PDF Receipt</a>
+              <div class="d-flex flex-wrap justify-content-end gap-1">
+                <a href="{% url 'fee_pdf' x.pk %}" class="btn btn-sm btn-outline-danger py-0 px-2" style="font-size: 0.72rem;">PDF Receipt</a>
+                {% for p in x.payments.all %}
+                  <a href="{% url 'payment_pdf' p.pk %}" class="btn btn-sm btn-outline-secondary py-0 px-1" style="font-size: 0.7rem;" title="{{ p.receipt_no }} ({{ p.method }})">{{ p.receipt_no }}</a>
+                {% endfor %}
+              </div>
             </div>
           </li>
         {% empty %}

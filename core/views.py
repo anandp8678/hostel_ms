@@ -25,6 +25,7 @@ from .pdf_services import (
     generate_fee_invoice_pdf,
     generate_fees_report_pdf,
     generate_gate_pass_pdf,
+    generate_payment_receipt_pdf,
 )
 from .services import (
     approve_room_change_request,
@@ -807,7 +808,7 @@ def fees_calculate_monthly(request):
 
 @staff
 def payment_new(request, fee_id):
-    fee = get_object_or_404(m.Fee.objects.select_related("student__user"), pk=fee_id)
+    fee = get_object_or_404(m.Fee.objects.select_related("student__user", "student__parent__user"), pk=fee_id)
     _assert_building_access(request, student=fee.student)
     fee.sync_late_fine()
     form = f.PaymentForm(request.POST or None, initial={"amount": fee.balance})
@@ -816,7 +817,22 @@ def payment_new(request, fee_id):
         p = form.save(commit=False)
         p.recorded_by = request.user
         p.save()
-        messages.success(request, "Payment recorded.")
+
+        targets = [fee.student.user]
+        if fee.student.parent and fee.student.parent.user:
+            targets.append(fee.student.parent.user)
+        notify_users(
+            recipients=targets,
+            title=f"Payment Receipt {p.receipt_no}: ₹{p.amount:,.2f}",
+            message=(
+                f"Payment of ₹{p.amount:,.2f} via {p.method} received for {fee.title} "
+                f"({fee.student.user.display_name}). Remaining balance: ₹{fee.balance:,.2f}."
+            ),
+            category="fee",
+            link=reverse("my_fees"),
+            actor=request.user,
+        )
+        messages.success(request, f"Payment {p.receipt_no} recorded (₹{p.amount:,.2f} via {p.method}).")
         return redirect("fees")
     return show(request, "form", title=f"Record payment · {fee.student} · {fee.title} (balance {fee.balance})", form=form, back=reverse("fees"))
 
@@ -903,6 +919,33 @@ def fee_invoice_pdf(request, pk):
 
     pdf_bytes = generate_fee_invoice_pdf(fee, current_user=u)
     filename = f"fee_receipt_{fee.student.roll_no}_{fee.pk}.pdf"
+    resp = HttpResponse(pdf_bytes, content_type="application/pdf")
+    resp["Content-Disposition"] = f'attachment; filename="{filename}"'
+    return resp
+
+
+@login_required
+def payment_receipt_pdf(request, pk):
+    """Exports an official individual Payment Receipt PDF (Cash/UPI/Bank Transfer/Cheque)."""
+    payment = get_object_or_404(
+        m.Payment.objects.select_related("fee__student__user", "fee__student__parent__user", "recorded_by"),
+        pk=pk,
+    )
+    u = request.user
+    if u.role in STAFF:
+        _assert_building_access(request, student=payment.fee.student)
+    elif u.role == "student":
+        if payment.fee.student.user_id != u.pk:
+            raise PermissionDenied
+    elif u.role == "parent":
+        p = getattr(u, "parent", None)
+        if not p or payment.fee.student not in p.children.all():
+            raise PermissionDenied
+    else:
+        raise PermissionDenied
+
+    pdf_bytes = generate_payment_receipt_pdf(payment, current_user=u)
+    filename = f"payment_receipt_{payment.fee.student.roll_no}_{payment.receipt_no}.pdf"
     resp = HttpResponse(pdf_bytes, content_type="application/pdf")
     resp["Content-Disposition"] = f'attachment; filename="{filename}"'
     return resp
@@ -4283,6 +4326,20 @@ def my_fees(request):
     for f_obj in s.fees.filter(due_date__lt=date.today()):
         f_obj.sync_late_fine()
 
+    def _fee_actions_html(fee_obj):
+        parts = [format_html('<a class="btn btn-sm btn-outline-danger" href="{}">Receipt</a>', reverse("fee_pdf", args=[fee_obj.pk]))]
+        for pay in fee_obj.payments.all():
+            parts.append(
+                format_html(
+                    ' <a class="btn btn-sm btn-outline-secondary" href="{}" title="{} ({})">{}</a>',
+                    reverse("payment_pdf", args=[pay.pk]),
+                    pay.method,
+                    pay.paid_on.strftime("%d %b %Y"),
+                    pay.receipt_no,
+                )
+            )
+        return mark_safe("".join(str(part) for part in parts))
+
     rows = [
         (
             x.title,
@@ -4295,9 +4352,9 @@ def my_fees(request):
             f"₹{x.balance}",
             date_s(x.due_date),
             badge(x.status),
-            format_html('<a class="btn btn-sm btn-outline-danger" href="{}">Receipt</a>', reverse("fee_pdf", args=[x.pk])),
+            _fee_actions_html(x),
         )
-        for x in s.fees.all()
+        for x in s.fees.prefetch_related("payments").all()
     ]
 
     export_url = reverse("my_fees_export_pdf")
