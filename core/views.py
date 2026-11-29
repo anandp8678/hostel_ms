@@ -1,3 +1,4 @@
+import calendar
 import csv
 from decimal import Decimal
 import json
@@ -595,10 +596,14 @@ def fees_calculate_monthly(request):
     """
     Scans attendance records for consecutive absent days (>= 3 days),
     calculates monthly hostel rent, food charges, and mess cut rebates.
-    Allows the warden to adjust any student's figures directly before saving bills.
+    Supports Full Month (default) and Pro-Rata (intersected with RoomAllocation start..end).
     """
     buildings, active_building, is_building_locked = _get_building_scope(request)
     year_filter = (request.POST.get("year") or request.GET.get("year") or "").strip()
+    billing_mode = (request.POST.get("mode") or request.GET.get("mode") or "full").strip()
+    if billing_mode not in ("full", "pro_rata"):
+        billing_mode = "full"
+    is_pro_rata = (billing_mode == "pro_rata")
     cfg = m.FeeConfig.get_config()
     today = date.today()
 
@@ -617,6 +622,7 @@ def fees_calculate_monthly(request):
         selected_date = date(today.year, today.month, 1)
         year, month = selected_date.year, selected_date.month
 
+    month_end = date(year, month, calendar.monthrange(year, month)[1])
     month_str = f"{year:04d}-{month:02d}"
     month_label = selected_date.strftime("%B %Y")
 
@@ -632,8 +638,16 @@ def fees_calculate_monthly(request):
         else:
             m_num -= 1
 
+    base_qs = m.Student.objects.filter(is_active=True)
+    if is_pro_rata:
+        base_qs = m.Student.objects.filter(
+            Q(is_active=True)
+            | Q(allocations__start_date__lte=month_end, allocations__end_date__isnull=True)
+            | Q(allocations__start_date__lte=month_end, allocations__end_date__gte=selected_date)
+        ).distinct()
+
     active_students = list(
-        m.Student.objects.filter(is_active=True)
+        base_qs
         .select_related("user")
         .prefetch_related(
             Prefetch("allocations", queryset=m.RoomAllocation.objects.filter(end_date__isnull=True).select_related("room__building"))
@@ -661,11 +675,13 @@ def fees_calculate_monthly(request):
                 if not student:
                     continue
 
+                calc_p = calculate_student_monthly_fee(student, year, month, config=cfg, pro_rata=is_pro_rata)
+
                 raw_rent = (request.POST.get(f"rent_{sid}") or "").strip()
-                rent_val = Decimal(raw_rent) if raw_rent else cfg.get_rent_for_room(student.room)
+                rent_val = Decimal(raw_rent) if raw_rent else calc_p["rent_amount"]
 
                 raw_food = (request.POST.get(f"food_{sid}") or "").strip()
-                food_val = Decimal(raw_food) if raw_food else Decimal("0.00")
+                food_val = Decimal(raw_food) if raw_food else calc_p["food_amount"]
 
                 raw_days = (request.POST.get(f"mess_days_{sid}") or "").strip()
                 mess_days_val = int(raw_days) if raw_days.isdigit() else 0
@@ -676,7 +692,8 @@ def fees_calculate_monthly(request):
                 raw_total = (request.POST.get(f"total_{sid}") or "").strip()
                 total_val = Decimal(raw_total) if raw_total else max(Decimal("0.00"), rent_val + food_val - mess_cut_val)
 
-                notes = f"Rent: ₹{rent_val} | Food: ₹{food_val} | Mess Cut: -₹{mess_cut_val} ({mess_days_val}d)"
+                prefix = f"Pro-Rata ({calc_p['stay_period_display']}) | " if is_pro_rata else ""
+                notes = f"{prefix}Rent: ₹{rent_val} | Food: ₹{food_val} | Mess Cut: -₹{mess_cut_val} ({mess_days_val}d)"
 
                 existing = m.Fee.objects.filter(student=student, month=month_str).first()
                 if existing:
@@ -685,6 +702,7 @@ def fees_calculate_monthly(request):
                     existing.food_amount = food_val
                     existing.mess_cut_days = mess_days_val
                     existing.mess_cut_amount = mess_cut_val
+                    existing.base_amount = max(Decimal("0.00"), rent_val + food_val - mess_cut_val)
                     existing.amount = total_val
                     existing.due_date = due_date
                     existing.notes = notes
@@ -734,19 +752,20 @@ def fees_calculate_monthly(request):
     total_mess_cut_all = Decimal("0.00")
 
     for s in active_students:
-        calc = calculate_student_monthly_fee(s, year, month, config=cfg)
+        calc = calculate_student_monthly_fee(s, year, month, config=cfg, pro_rata=is_pro_rata)
         ex = existing_fees.get(s.pk)
+        use_existing = bool(ex and not is_pro_rata)
         row = {
             "student": s,
             "room": s.room,
-            "room_type": s.room.room_type_label if s.room else "Unallocated",
+            "room_type": calc["room_type"],
             "calc": calc,
             "existing_fee": ex,
-            "rent": ex.rent_amount if ex and ex.rent_amount else calc["rent_amount"],
-            "food": ex.food_amount if ex and ex.food_amount else calc["food_amount"],
-            "mess_days": ex.mess_cut_days if ex else calc["mess_cut_days"],
-            "mess_cut": ex.mess_cut_amount if ex and ex.mess_cut_amount else calc["mess_cut_amount"],
-            "total": ex.amount if ex else calc["total_amount"],
+            "rent": ex.rent_amount if (use_existing and ex.rent_amount) else calc["rent_amount"],
+            "food": ex.food_amount if (use_existing and ex.food_amount) else calc["food_amount"],
+            "mess_days": ex.mess_cut_days if use_existing else calc["mess_cut_days"],
+            "mess_cut": ex.mess_cut_amount if (use_existing and ex.mess_cut_amount) else calc["mess_cut_amount"],
+            "total": ex.amount if use_existing else calc["total_amount"],
         }
         calc_rows.append(row)
         total_projected += row["total"]
@@ -760,6 +779,8 @@ def fees_calculate_monthly(request):
         "month_str": month_str,
         "month_label": month_label,
         "available_months": available_months,
+        "billing_mode": billing_mode,
+        "is_pro_rata": is_pro_rata,
         "calc_rows": calc_rows,
         "default_title": f"Hostel & Mess Fee - {month_label}",
         "default_due": default_due.strftime("%Y-%m-%d"),
