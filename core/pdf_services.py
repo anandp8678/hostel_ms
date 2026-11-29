@@ -620,3 +620,348 @@ def generate_gate_pass_pdf(gate_pass):
     story.append(detail_table)
     doc.build(story)
     return buf.getvalue()
+
+
+def generate_payment_receipt_pdf(payment, current_user=None):
+    """Generate a single-page portrait A4 Official Receipt PDF for an individual Payment transaction."""
+    fee = payment.fee
+    s = fee.student
+    room_obj = s.room
+    room_str = str(room_obj) if room_obj else "Unallocated"
+    bld_str = room_obj.building.name if (room_obj and room_obj.building) else "Unassigned"
+    parent_user = getattr(getattr(s, "parent", None), "user", None)
+    parent_str = parent_user.display_name if parent_user else "—"
+    parent_phone = parent_user.phone if (parent_user and parent_user.phone) else "—"
+    rec_by = payment.recorded_by.display_name if payment.recorded_by else "Hostel Accounts"
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=40, rightMargin=40, topMargin=36, bottomMargin=40)
+    styles = get_styles()
+    story = []
+
+    hdr_data = [
+        [
+            Paragraph("<b>HOSTEL MANAGEMENT SYSTEM</b>", ParagraphStyle("PayTitle", fontName="Helvetica-Bold", fontSize=15, textColor=colors.HexColor("#0b2545"))),
+            Paragraph(f"<b>OFFICIAL PAYMENT RECEIPT</b><br/><font size=8 color='#64748b'>Receipt No: {escape(payment.receipt_no)}</font>", styles["TableCellRightBold"]),
+        ],
+        [
+            Paragraph("Verified Individual Fee Payment Acknowledgement", ParagraphStyle("PaySub", fontName="Helvetica", fontSize=9, textColor=colors.HexColor("#64748b"))),
+            Paragraph(f"Payment Date: <b>{payment.paid_on.strftime('%d %b %Y')}</b>", styles["TableCellRight"]),
+        ],
+    ]
+    hdr_table = Table(hdr_data, colWidths=[330, 185])
+    hdr_table.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 2)]))
+    story.append(hdr_table)
+    story.append(Spacer(1, 6))
+    story.append(HRFlowable(width="100%", thickness=1.5, color=colors.HexColor("#0b2545"), spaceAfter=12))
+
+    info_data = [
+        [Paragraph("<b>RESIDENT DETAILS</b>", styles["TableCellBold"]), Paragraph("<b>TRANSACTION SUMMARY</b>", styles["TableCellBold"])],
+        [Paragraph(f"<b>Name:</b> {escape(s.user.display_name)}", styles["TableCell"]), Paragraph(f"<b>Receipt Ref:</b> {escape(payment.receipt_no)}", styles["TableCellBold"])],
+        [Paragraph(f"<b>Roll No / Year:</b> {escape(s.roll_no)} ({escape(getattr(s, 'year_short', ''))})", styles["TableCell"]), Paragraph(f"<b>Payment Mode:</b> <b>{escape(payment.method)}</b>", styles["TableCell"])],
+        [Paragraph(f"<b>Room / Bldg:</b> {escape(room_str)} · {escape(bld_str)}", styles["TableCell"]), Paragraph(f"<b>UTR / Ref No:</b> {escape(payment.reference or '—')}", styles["TableCell"])],
+        [Paragraph(f"<b>Parent / Contact:</b> {escape(parent_str)} ({escape(parent_phone)})", styles["TableCell"]), Paragraph(f"<b>Invoice:</b> {escape(fee.title)}", styles["TableCell"])],
+        [Paragraph(f"<b>Billing Month:</b> {escape(fee.month or 'Custom / General')}", styles["TableCell"]), Paragraph(f"<b>Recorded By:</b> {escape(rec_by)}", styles["TableCell"])],
+    ]
+    info_table = Table(info_data, colWidths=[260, 255])
+    info_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e8f1fb")),
+        ("BACKGROUND", (0, 1), (-1, -1), colors.HexColor("#f8fafc")),
+        ("BOX", (0, 0), (-1, -1), 1, colors.HexColor("#cbd5e1")),
+        ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#e2e8f0")),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(info_table)
+    story.append(Spacer(1, 14))
+
+    total_paid = fee.paid
+    bal_due = fee.balance
+    prior_paid = max(Decimal("0.00"), Decimal(total_paid) - Decimal(payment.amount))
+
+    ledger_data = [
+        [Paragraph("Payment Particulars", styles["TableHeader"]), Paragraph("Details", styles["TableHeader"]), Paragraph("Amount (₹)", styles["TableHeader"])],
+        [Paragraph("<b>Invoice Net Payable</b>", styles["TableCellBold"]), Paragraph(escape(fee.title), styles["TableCell"]), Paragraph(f"₹{fee.amount:,.2f}", styles["TableCellRight"])],
+        [Paragraph("Previously Settled Amount", styles["TableCell"]), Paragraph("Prior verified payments on this invoice", styles["TableCell"]), Paragraph(f"₹{prior_paid:,.2f}", styles["TableCellRight"])],
+        [
+            Paragraph("<b>AMOUNT RECEIVED (THIS RECEIPT)</b>", ParagraphStyle("RecPaid", parent=styles["TableCellBold"], textColor=colors.HexColor("#166534"))),
+            Paragraph(f"Paid via {escape(payment.method)} on {payment.paid_on.strftime('%d %b %Y')}", styles["TableCell"]),
+            Paragraph(f"<b>₹{payment.amount:,.2f}</b>", ParagraphStyle("RecPaidAmt", parent=styles["TableCellRightBold"], textColor=colors.HexColor("#166534"))),
+        ],
+        [Paragraph("Total Cumulative Paid", styles["TableCellBold"]), Paragraph("All payments against this invoice", styles["TableCell"]), Paragraph(f"<b>₹{total_paid:,.2f}</b>", styles["TableCellRightBold"])],
+        [
+            Paragraph("<b>REMAINING INVOICE BALANCE</b>", styles["TableCellBold"]),
+            Paragraph("Settled in Full" if bal_due <= 0 else f"Due {fee.due_date.strftime('%d %b %Y')}", styles["TableCell"]),
+            Paragraph(
+                f"<b>₹{bal_due:,.2f}</b>",
+                ParagraphStyle("RecBal", parent=styles["TableCellRightBold"], textColor=colors.HexColor("#dc2626") if bal_due > 0 else colors.HexColor("#166534")),
+            ),
+        ],
+    ]
+    ledger_table = Table(ledger_data, colWidths=[200, 210, 105])
+    ledger_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0b2545")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+        ("BACKGROUND", (0, 3), (-1, 3), colors.HexColor("#dcfce7")),
+        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#f1f5f9")),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(ledger_table)
+    story.append(Spacer(1, 24))
+
+    sig_data = [[
+        Paragraph("<b>Note:</b> This computer-generated receipt acknowledges payment of hostel/mess dues recorded on the stated date.", styles["TableCell"]),
+        Paragraph("<b>Authorized Receiver</b><br/><br/><br/>____________________________<br/>Hostel Warden / Accounts Office", styles["TableCellCenter"]),
+    ]]
+    sig_table = Table(sig_data, colWidths=[315, 200])
+    sig_table.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("BOX", (0, 0), (0, 0), 0.5, colors.HexColor("#e2e8f0")),
+        ("BACKGROUND", (0, 0), (0, 0), colors.HexColor("#f8fafc")),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(KeepTogether(sig_table))
+    doc.build(story, canvasmaker=NumberedCanvas)
+    return buf.getvalue()
+
+
+def generate_deposit_clearance_pdf(deposit, current_user=None):
+    """Generate portrait A4 Caution / Security Deposit & Checkout Clearance Receipt PDF."""
+    s = deposit.student
+    room_obj = s.room
+    room_str = str(room_obj) if room_obj else "Unallocated / Vacated"
+    bld_str = room_obj.building.name if (room_obj and room_obj.building) else "Hostel Office"
+    deds = list(deposit.deductions.all())
+    rec_by = deposit.recorded_by.display_name if deposit.recorded_by else "Hostel Accounts"
+    proc_by = deposit.processed_by.display_name if deposit.processed_by else "Pending Clearance"
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=40, rightMargin=40, topMargin=36, bottomMargin=40)
+    styles = get_styles()
+    story = []
+
+    hdr_data = [
+        [
+            Paragraph("<b>HOSTEL MANAGEMENT SYSTEM</b>", ParagraphStyle("DepTitle", fontName="Helvetica-Bold", fontSize=15, textColor=colors.HexColor("#0b2545"))),
+            Paragraph(f"<b>CAUTION DEPOSIT CLEARANCE</b><br/><font size=8 color='#64748b'>Receipt No: {escape(deposit.receipt_no)}</font>", styles["TableCellRightBold"]),
+        ],
+        [
+            Paragraph("Security Deposit Holding, Damage Deductions &amp; Refund Statement", ParagraphStyle("DepSub", fontName="Helvetica", fontSize=9, textColor=colors.HexColor("#64748b"))),
+            Paragraph(f"Issue Date: <b>{date.today().strftime('%d %b %Y')}</b>", styles["TableCellRight"]),
+        ],
+    ]
+    hdr_table = Table(hdr_data, colWidths=[330, 185])
+    hdr_table.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 2)]))
+    story.append(hdr_table)
+    story.append(Spacer(1, 6))
+    story.append(HRFlowable(width="100%", thickness=1.5, color=colors.HexColor("#0b2545"), spaceAfter=12))
+
+    info_data = [
+        [Paragraph("<b>RESIDENT DETAILS</b>", styles["TableCellBold"]), Paragraph("<b>DEPOSIT &amp; CLEARANCE DETAILS</b>", styles["TableCellBold"])],
+        [Paragraph(f"<b>Name:</b> {escape(s.user.display_name)}", styles["TableCell"]), Paragraph(f"<b>Deposit Status:</b> <b>{escape(deposit.status)}</b>", styles["TableCellBold"])],
+        [Paragraph(f"<b>Roll No / Year:</b> {escape(s.roll_no)} ({escape(getattr(s, 'year_short', ''))})", styles["TableCell"]), Paragraph(f"<b>Deposited On:</b> {deposit.paid_on.strftime('%d %b %Y')} ({escape(deposit.payment_method)})", styles["TableCell"])],
+        [Paragraph(f"<b>Room / Building:</b> {escape(room_str)} · {escape(bld_str)}", styles["TableCell"]), Paragraph(f"<b>Deposit Ref:</b> {escape(deposit.reference or '—')}", styles["TableCell"])],
+        [Paragraph(f"<b>Recorded By:</b> {escape(rec_by)}", styles["TableCell"]), Paragraph(f"<b>Clearance Processed By:</b> {escape(proc_by)}", styles["TableCell"])],
+    ]
+    info_table = Table(info_data, colWidths=[255, 260])
+    info_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e8f1fb")),
+        ("BACKGROUND", (0, 1), (-1, -1), colors.HexColor("#f8fafc")),
+        ("BOX", (0, 0), (-1, -1), 1, colors.HexColor("#cbd5e1")),
+        ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#e2e8f0")),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(info_table)
+    story.append(Spacer(1, 14))
+
+    ded_rows = [[
+        Paragraph("Date", styles["TableHeader"]),
+        Paragraph("Deduction Particular (Key Loss / Damage / Dues)", styles["TableHeader"]),
+        Paragraph("Amount (₹)", styles["TableHeader"]),
+    ]]
+    if deds:
+        for d in deds:
+            ded_rows.append([
+                Paragraph(d.incurred_on.strftime("%d %b %Y"), styles["TableCellCenter"]),
+                Paragraph(escape(d.reason), styles["TableCell"]),
+                Paragraph(f"-₹{d.amount:,.2f}", styles["TableCellRightBold"]),
+            ])
+    else:
+        ded_rows.append([
+            Paragraph("—", styles["TableCellCenter"]),
+            Paragraph("No damage or key-loss deductions logged.", styles["TableCell"]),
+            Paragraph("₹0.00", styles["TableCellRight"]),
+        ])
+    ded_table = Table(ded_rows, colWidths=[90, 325, 100])
+    ded_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1e3a8a")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(ded_table)
+    story.append(Spacer(1, 14))
+
+    refund_date_lbl = deposit.refunded_on.strftime("%d %b %Y") if deposit.refunded_on else "Pending"
+    refund_mode_lbl = deposit.refund_method or "—"
+    settle_rows = [
+        [Paragraph("<b>Original Caution Deposit Held</b>", styles["TableCellBold"]), Paragraph(f"<b>₹{deposit.amount:,.2f}</b>", styles["TableCellRightBold"])],
+        [Paragraph("Total Approved Deductions", styles["TableCell"]), Paragraph(f"-₹{deposit.deduction_amount:,.2f}", ParagraphStyle("DedSum", parent=styles["TableCellRightBold"], textColor=colors.HexColor("#b91c1c")))],
+        [Paragraph("Net Eligible Refundable Amount", styles["TableCellBold"]), Paragraph(f"<b>₹{deposit.refundable_balance:,.2f}</b>", styles["TableCellRightBold"])],
+        [Paragraph(f"Amount Refunded ({escape(refund_mode_lbl)} · {refund_date_lbl} · Ref: {escape(deposit.refund_reference or '—')})", styles["TableCell"]), Paragraph(f"<b>₹{deposit.refund_amount:,.2f}</b>", ParagraphStyle("RefSum", parent=styles["TableCellRightBold"], textColor=colors.HexColor("#166534")))],
+        [Paragraph("<b>Remaining Refund Balance</b>", styles["TableCellBold"]), Paragraph(f"<b>₹{deposit.pending_refund_balance:,.2f}</b>", styles["TableCellRightBold"])],
+    ]
+    settle_table = Table(settle_rows, colWidths=[390, 125])
+    settle_table.setStyle(TableStyle([
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#f8fafc")),
+        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#e2e8f0")),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(settle_table)
+    story.append(Spacer(1, 24))
+
+    sig_data = [[
+        Paragraph("<b>Clearance Certification:</b> Resident room keys, furniture, and mess clearance inspected prior to settlement.", styles["TableCell"]),
+        Paragraph("<b>Warden / Accounts Clearance</b><br/><br/><br/>____________________________<br/>Authorized Signatory", styles["TableCellCenter"]),
+    ]]
+    sig_table = Table(sig_data, colWidths=[315, 200])
+    sig_table.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("BOX", (0, 0), (0, 0), 0.5, colors.HexColor("#e2e8f0")),
+        ("BACKGROUND", (0, 0), (0, 0), colors.HexColor("#f8fafc")),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(KeepTogether(sig_table))
+    doc.build(story, canvasmaker=NumberedCanvas)
+    return buf.getvalue()
+
+
+def generate_collection_report_pdf(payments_list, title="Hostel Fee Collection Register", subtitle="", method_totals=None, staff_user=None):
+    """Generate landscape A4 Daily/Monthly Fee Collection Statement grouped with payment-method totals."""
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=landscape(A4), leftMargin=36, rightMargin=36, topMargin=36, bottomMargin=40)
+    styles = get_styles()
+    story = []
+
+    generated_at = datetime.now().strftime("%d %b %Y, %I:%M %p")
+    user_str = staff_user.display_name if staff_user else "Hostel Office"
+    if not subtitle:
+        subtitle = f"Generated on {generated_at} by {user_str}"
+
+    hdr_data = [
+        [Paragraph(f"<b>{escape(title)}</b>", styles["ReportTitle"]), Paragraph(f"<b>Hostel Accounts</b><br/>{generated_at}", styles["TableCellRight"])],
+        [Paragraph(escape(subtitle), styles["ReportSubtitle"]), Paragraph(f"Prepared By: <b>{escape(user_str)}</b>", styles["TableCellRight"])],
+    ]
+    hdr_table = Table(hdr_data, colWidths=[540, 230])
+    hdr_table.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 2)]))
+    story.append(hdr_table)
+    story.append(Spacer(1, 10))
+
+    method_totals = method_totals or {}
+    total_collected = sum((p.amount for p in payments_list), Decimal("0.00"))
+    kpi_data = [
+        [
+            Paragraph("Transactions", styles["MetaLabel"]),
+            Paragraph("Total Collected", styles["MetaLabel"]),
+            Paragraph("Cash", styles["MetaLabel"]),
+            Paragraph("UPI", styles["MetaLabel"]),
+            Paragraph("Bank Transfer", styles["MetaLabel"]),
+            Paragraph("Cheque", styles["MetaLabel"]),
+        ],
+        [
+            Paragraph(f"<b>{len(payments_list)}</b>", styles["ReportTitle"]),
+            Paragraph(f"<b>₹{total_collected:,.2f}</b>", ParagraphStyle("ColTot", parent=styles["ReportTitle"], textColor=colors.HexColor("#16a34a"))),
+            Paragraph(f"<b>₹{method_totals.get('Cash', Decimal('0.00')):,.2f}</b>", styles["ReportTitle"]),
+            Paragraph(f"<b>₹{method_totals.get('UPI', Decimal('0.00')):,.2f}</b>", styles["ReportTitle"]),
+            Paragraph(f"<b>₹{method_totals.get('Bank Transfer', Decimal('0.00')):,.2f}</b>", styles["ReportTitle"]),
+            Paragraph(f"<b>₹{method_totals.get('Cheque', Decimal('0.00')):,.2f}</b>", styles["ReportTitle"]),
+        ],
+    ]
+    kpi_table = Table(kpi_data, colWidths=[770 / 6] * 6)
+    kpi_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#f8fafc")),
+        ("BOX", (0, 0), (-1, -1), 1, colors.HexColor("#cbd5e1")),
+        ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#e2e8f0")),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+    ]))
+    story.append(kpi_table)
+    story.append(Spacer(1, 10))
+
+    rows = [[
+        Paragraph("Receipt No", styles["TableHeader"]),
+        Paragraph("Date", styles["TableHeader"]),
+        Paragraph("Roll No", styles["TableHeader"]),
+        Paragraph("Resident Name", styles["TableHeader"]),
+        Paragraph("Building / Room", styles["TableHeader"]),
+        Paragraph("Fee Invoice", styles["TableHeader"]),
+        Paragraph("Method", styles["TableHeader"]),
+        Paragraph("Reference", styles["TableHeader"]),
+        Paragraph("Amount (₹)", styles["TableHeader"]),
+    ]]
+    for p in payments_list:
+        st = p.fee.student
+        rm = st.room
+        bld_room = f"{rm}" if rm else "Unallocated"
+        rows.append([
+            Paragraph(escape(p.receipt_no), styles["TableCellBold"]),
+            Paragraph(p.paid_on.strftime("%d %b %Y"), styles["TableCellCenter"]),
+            Paragraph(escape(st.roll_no), styles["TableCellCenter"]),
+            Paragraph(escape(st.user.display_name), styles["TableCell"]),
+            Paragraph(escape(bld_room), styles["TableCellCenter"]),
+            Paragraph(escape(p.fee.title[:30]), styles["TableCell"]),
+            Paragraph(escape(p.method), styles["TableCellCenter"]),
+            Paragraph(escape(p.reference or "—"), styles["TableCell"]),
+            Paragraph(f"<b>{p.amount:,.2f}</b>", styles["TableCellRightBold"]),
+        ])
+    rows.append([
+        Paragraph("<b>TOTAL</b>", styles["TableCellBold"]),
+        Paragraph("", styles["TableCell"]),
+        Paragraph("", styles["TableCell"]),
+        Paragraph(f"<b>{len(payments_list)} Receipt(s)</b>", styles["TableCellBold"]),
+        Paragraph("", styles["TableCell"]),
+        Paragraph("", styles["TableCell"]),
+        Paragraph("", styles["TableCell"]),
+        Paragraph("", styles["TableCell"]),
+        Paragraph(f"<b>₹{total_collected:,.2f}</b>", styles["TableCellRightBold"]),
+    ])
+
+    tbl = Table(rows, colWidths=[70, 65, 65, 115, 95, 125, 75, 80, 80], repeatRows=1)
+    tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0b2545")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("GRID", (0, 0), (-1, -2), 0.5, colors.HexColor("#cbd5e1")),
+        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#e2e8f0")),
+        ("LINEABOVE", (0, -1), (-1, -1), 1, colors.HexColor("#0b2545")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, colors.HexColor("#f8fafc")]),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+    story.append(tbl)
+    doc.build(story, canvasmaker=NumberedCanvas)
+    return buf.getvalue()
